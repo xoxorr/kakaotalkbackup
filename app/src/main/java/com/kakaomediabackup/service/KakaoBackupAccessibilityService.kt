@@ -39,6 +39,7 @@ class KakaoBackupAccessibilityService : AccessibilityService() {
     private val lastActionEpochMs = AtomicLong(0L)
     private var consecutiveUnknownOrStallCount = 0
     private var consecutiveEmptyScrollCount = 0
+    private var moreMenuClickCount = 0
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         val session = AutomationRuntimeController.state.value
@@ -287,8 +288,24 @@ class KakaoBackupAccessibilityService : AccessibilityService() {
         )
         val targetAppNode = adapter.findOurAppInSystemShareSheet(root, labels)
         if (targetAppNode != null) {
+            moreMenuClickCount = 0
             AutomationRuntimeController.onBatchSharedToOurApp()
             performClickOnNode(targetAppNode, registry)
+            return
+        }
+
+        // 공유 시트에 우리 앱이 바로 안 보이면 '더보기'를 눌러 전체 앱 목록을 펼침
+        val moreNode = root.flatten().firstOrNull { n ->
+            n.isVisibleToUser && !AutomationSafetyDetector.isDestructiveNode(n) &&
+                listOf(n.text, n.contentDescription).any { s ->
+                    val v = s?.trim().orEmpty()
+                    v == "더보기" || v == "더 보기" || v.equals("More", ignoreCase = true) ||
+                        v == "앱 더보기" || v == "다른 앱"
+                }
+        }
+        if (moreNode != null && moreMenuClickCount < 2) {
+            moreMenuClickCount++
+            performClickOnNode(moreNode, registry)
             return
         }
 
