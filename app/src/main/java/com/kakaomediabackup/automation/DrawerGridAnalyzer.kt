@@ -143,6 +143,8 @@ object DrawerGridAnalyzer {
     private val bareCountRegex = Regex("^\\s*([\\d,]+)\\s*개\\s*$")
     private val selectedCountRegexes = listOf(
         Regex("([\\d,]+)\\s*개\\s*(?:항목\\s*)?선택"),
+        // 실기기(카카오톡 26.10): 툴바 #toolbar_default_right_count_text d="선택됨, 47개"
+        Regex("선택됨\\s*[,:]?\\s*([\\d,]+)\\s*개"),
         Regex("선택(?:됨|한\\s*항목|\\s*항목)?\\s*[:(]?\\s*([\\d,]+)\\s*(?:개|\\))"),
         Regex("^\\s*([\\d,]+)\\s*/\\s*\\d{2,4}\\s*$"),
         Regex("([\\d,]+)\\s*selected", RegexOption.IGNORE_CASE)
@@ -221,8 +223,9 @@ object DrawerGridAnalyzer {
         val rows = ArrayList<MutableList<UiNode>>()
         for (n in sortedByTop) {
             val row = rows.lastOrNull()
-            // 위가 잘린 칸은 top이 같고 bottom이 다를 수 있으므로 bottom 기준도 함께 본다
-            if (row != null && (abs(row[0].boundsTop - n.boundsTop) <= rowTol || abs(row[0].boundsBottom - n.boundsBottom) <= rowTol)) {
+            // top 기준으로만 묶는다. (위가 잘린 줄은 모두 그리드 위쪽에서 top이 같고, 아래가 잘린 줄도 top은 같다.
+            // bottom까지 보면 아래가 잘린 다음 줄 칸이 윗줄에 섞여 순서가 꼬인다 — 실기기에서 확인)
+            if (row != null && abs(row[0].boundsTop - n.boundsTop) <= rowTol) {
                 row.add(n)
             } else {
                 rows.add(mutableListOf(n))

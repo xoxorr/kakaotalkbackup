@@ -93,6 +93,8 @@ class KakaoBackupAccessibilityService : AccessibilityService() {
     // GridView의 접근성 스크롤은 한 화면을 통째로 넘겨 선택한 칸이 사라지므로 처음부터 짧게 끌어서 넘긴다
     private var useGestureScroll = true
     private var nudgedBack = false
+    /** 직전 차례의 화면 지문. 같아야(화면이 멈춰 있어야) 누른다 — 넘긴 뒤 관성으로 계속 움직이는 중에 누르면 엉뚱한 칸이 눌림 */
+    private var lastTickFingerprint: String? = null
     private var backwardRecovery = false
 
     private var downloadStartedAt = 0L
@@ -173,6 +175,7 @@ class KakaoBackupAccessibilityService : AccessibilityService() {
         backwardRecovery = false
         nudgedBack = false
         useGestureScroll = true
+        lastTickFingerprint = null
         downloadStableTicks = 0
     }
 
@@ -377,6 +380,11 @@ class KakaoBackupAccessibilityService : AccessibilityService() {
             return
         }
         if (next.cells.isNotEmpty()) {
+            val fp = info.fingerprint()
+            if (fp != lastTickFingerprint) {
+                lastTickFingerprint = fp
+                return
+            }
             val remaining = limit - batch
             var toTap: List<GridCell> = if (!firstTapVerified) next.cells.take(1) else next.cells.take(remaining)
             // 이번 탭으로 한도가 딱 차는데 그 칸 뒤에 누를 칸이 화면에 없으면 한 칸 남기고 저장 →
@@ -425,6 +433,7 @@ class KakaoBackupAccessibilityService : AccessibilityService() {
             if (!nudgedBack) {
                 nudgedBack = true
                 scrollBackSmall(info)
+                lastTickFingerprint = null
                 return
             }
             halt("first_row_hidden", "맨 윗줄 사진의 체크 칸이 가려져 있어 멈췄어요. 화면을 손가락으로 조금 내려서 맨 윗줄이 다 보이게 한 뒤 '이어서 하기'를 눌러 주세요.", root, info)
@@ -441,6 +450,7 @@ class KakaoBackupAccessibilityService : AccessibilityService() {
             return
         }
         pendingScroll = PendingScroll(info.fingerprint(), info.selectedCountText, hadSelectedVisible, usedGesture = used)
+        lastTickFingerprint = null
     }
 
     /** @return true면 이어서 진행, false면 이번 차례는 여기서 끝 */
@@ -499,6 +509,11 @@ class KakaoBackupAccessibilityService : AccessibilityService() {
         }
         val confirmed = states.count { it == CellSelection.SELECTED }
         if (cur == null) batchCount += confirmed
+        // 화면의 '선택됨, N개'가 정확히 누른 만큼만 늘었는지 (다른 칸이 눌렸거나 풀렸으면 멈춤)
+        if (pv.prevCountText != null && cur != null && cur != pv.prevCountText + confirmed) {
+            halt("count_mismatch", "선택 개수가 누른 개수와 달라서 멈췄어요(화면이 움직이는 중에 눌렸을 수 있어요). 카카오톡에서 '취소'를 눌러 선택을 모두 푼 뒤, 아직 저장 안 된 사진이 맨 위에 오게 하고 '이어서 하기'를 눌러 주세요.", root, info)
+            return false
+        }
         val notSelectedCells = tapped.filterIndexed { i, c -> c != null && states[i] == CellSelection.UNSELECTED }.filterNotNull()
         if (notSelectedCells.isNotEmpty()) {
             if (confirmed == 0 && !firstTapVerified || verifyRetries >= 1) {
@@ -872,7 +887,7 @@ class KakaoBackupAccessibilityService : AccessibilityService() {
         private const val TICK_MS = 700L
         private const val TAP_INTERVAL_MS = 140L
         private const val TAP_DURATION_MS = 60L
-        private const val SWIPE_DURATION_MS = 450L
+        private const val SWIPE_DURATION_MS = 900L // 천천히 끌어야 손을 뗀 뒤 관성으로 더 넘어가지 않음
         private const val TOGGLE_SETTLE_MS = 1_400L
         private const val LEFT_KAKAO_TICKS = 86 // 약 1분
         private const val NO_CHANGE_SCROLLS_FOR_END = 3

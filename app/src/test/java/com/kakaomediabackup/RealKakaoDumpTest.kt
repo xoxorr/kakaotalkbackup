@@ -71,6 +71,23 @@ class RealKakaoDumpTest {
         assertEquals(info.cells[1].bounds, next.cells.first().bounds)
     }
 
+    @Test
+    fun `real scrolled screen - reads selected count and keeps clipped next row in its own row`() {
+        val info = DrawerGridAnalyzer.analyze(load("kakao26_drawer_scrolled_selected.txt"), 1248, 1972, 2.25f)
+        assertTrue(info.summary(), info.isDrawerGrid)
+        assertEquals(47, info.selectedCountText)
+        assertEquals(3, info.columns)
+        // 아래가 잘린 다음 줄 칸([0,1765])이 윗줄 사이에 끼면 안 된다
+        val rowOf1346 = info.cells.filter { it.bounds.top == 1346 }
+        assertEquals(3, rowOf1346.size)
+        assertTrue(rowOf1346.all { r -> r.row == rowOf1346[0].row })
+        assertEquals(1765, info.cells.last().bounds.top)
+        // 마지막 선택 칸([0,1346]) 다음은 같은 줄 두 번째 칸
+        val next = DrawerGridAnalyzer.nextCellsToSelect(info, null, 10)
+        assertEquals(418, next.cells.first().bounds.left)
+        assertEquals(1346, next.cells.first().bounds.top)
+    }
+
     companion object {
         private val lineRx = Regex("""^( *)(\S+)(.*)\[(-?\d+),(-?\d+)]\[(-?\d+),(-?\d+)]\s*$""")
         private val idRx = Regex("""#(\S+)""")
