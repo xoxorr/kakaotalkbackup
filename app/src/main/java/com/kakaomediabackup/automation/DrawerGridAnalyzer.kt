@@ -55,9 +55,11 @@ data class GridCell(
     val visibleFraction: Float,
     val safeFraction: Float,
     val tapPoint: Pair<Float, Float>?,
+    val tapOnCheck: Boolean = false,
     val label: String
 ) {
-    val isTappable: Boolean get() = tapPoint != null && visibleFraction >= MIN_TAP_FRACTION && safeFraction >= MIN_TAP_FRACTION
+    val isTappable: Boolean
+        get() = tapPoint != null && (tapOnCheck || (visibleFraction >= MIN_TAP_FRACTION && safeFraction >= MIN_TAP_FRACTION))
 
     companion object {
         const val MIN_TAP_FRACTION = 0.4f
@@ -148,7 +150,7 @@ object DrawerGridAnalyzer {
     private val downloadLabelRegex = Regex(
         "^(사진\\s*|파일\\s*|기기에\\s*|휴대폰에\\s*|폰에\\s*|모두\\s*|전체\\s*|선택\\s*항목\\s*)?(저장|다운로드|내려받기|내려\\s*받기)(하기)?$"
     )
-    private val selectToggleLabels = setOf("선택", "선택하기", "편집", "선택 모드", "여러 개 선택", "select", "edit")
+    private val selectToggleLabels = setOf("선택", "선택하기", "편집", "관리", "선택 모드", "여러 개 선택", "select", "edit")
     private val selectModeLabels = listOf("전체 선택", "선택 해제", "전체 해제", "선택 취소", "모두 선택")
     private val selectedWords = listOf("선택됨", "선택 됨", "selected", "checked", "선택 해제")
     private val unselectedWords = listOf("선택 안 됨", "선택 안됨", "선택되지 않음", "선택 안 함", "not selected", "unchecked")
@@ -173,15 +175,15 @@ object DrawerGridAnalyzer {
             n.boundsTop < headerLimit && labelOf(n).let { it.isNotEmpty() && it.length <= 20 && titleRegex.containsMatchIn(it) }
         }
 
-        // 1. 가장 큰 세로 스크롤 영역
-        val scroll = visible
+        // 1. 세로 스크롤 영역들 (실기기: 바깥 ScrollView 안에 GridView가 들어 있음)
+        val scrollables = visible
             .filter { it.isScrollable && it.height > screenHeight * 0.25f && it.width > screenWidth * 0.5f }
-            .maxByOrNull { IntRect.of(it).area }
-        val scrollRect = scroll?.let { IntRect.of(it) }
-        val searchArea = scrollRect ?: IntRect(0, (screenHeight * 0.10f).toInt(), screenWidth, screenHeight)
+        val outerScroll = scrollables.maxByOrNull { IntRect.of(it).area }
+        val searchArea = outerScroll?.let { IntRect.of(it) } ?: IntRect(0, (screenHeight * 0.10f).toInt(), screenWidth, screenHeight)
         // 스크롤 영역이 있으면 그 안의 노드만 칸 후보 (위에 겹친 버튼·하단 액션바 제외)
-        val scrollDescendants = HashSet<String>()
-        scroll?.flatten()?.forEach { scrollDescendants.add(it.nodeKey) }
+        val inAnyScroll = HashSet<String>()
+        scrollables.forEach { sc -> sc.flatten().forEach { inAnyScroll.add(it.nodeKey) } }
+        val scrollableKeys = scrollables.map { it.nodeKey }.toSet()
 
         // 2. 칸 후보: 화면 폭의 12~62%, 정사각형에 가까움
         val minW = screenWidth * 0.12f
@@ -190,8 +192,8 @@ object DrawerGridAnalyzer {
             val r = IntRect.of(n)
             r.width >= minW && r.width <= maxW &&
                 searchArea.containsRect(r, slack = 2) &&
-                n !== scroll &&
-                (scroll == null || n.nodeKey in scrollDescendants) &&
+                n.nodeKey !in scrollableKeys &&
+                (scrollables.isEmpty() || n.nodeKey in inAnyScroll) &&
                 !n.isScrollable &&
                 isCellLike(n)
         }
@@ -199,6 +201,15 @@ object DrawerGridAnalyzer {
 
         // 3. 같은 자리의 겹친 노드(아이템 FrameLayout과 안쪽 ImageView 등)는 하나로 합친다
         val merged = mergeNested(cellsRaw)
+
+        // 칸을 직접 담고 있는 가장 작은 스크롤 영역 = 그리드 (스크롤·터치 금지 기준)
+        val mergedKeys = merged.map { it.nodeKey }.toSet()
+        val scroll = scrollables
+            .filter { sc -> sc.flatten().any { it.nodeKey in mergedKeys } }
+            .minByOrNull { IntRect.of(it).area } ?: outerScroll
+        val scrollRect = scroll?.let { IntRect.of(it) }
+        val scrollDescendants = HashSet<String>()
+        scroll?.flatten()?.forEach { scrollDescendants.add(it.nodeKey) }
 
         val nominalW = merged.map { it.width }.sorted().let { if (it.isEmpty()) 0 else it[it.size / 2] }
         val nominalH = merged.map { it.height }.maxOrNull() ?: 0
@@ -264,6 +275,10 @@ object DrawerGridAnalyzer {
         val isSelectMode = selectedCountText != null || hasSelectModeWords || downloadButton != null || selectModeByCells
 
         // 8. 칸 정보 완성
+        // 실기기(카카오톡 26.10): 선택 모드에서 사진 가운데를 누르면 사진 보기가 열리고,
+        // 오른쪽 위 체크 칸(#check_area / CheckBox)을 눌러야 선택된다. 체크 칸이 있으면 반드시 그곳만 누른다.
+        val gridHasChecks = merged.any { findCheckTarget(it) != null }
+        fun safePoint(x: Float, y: Float) = gridBounds?.contains(x, y) == true && noTouch.none { it.contains(x, y) }
         val cells = ArrayList<GridCell>()
         rows.forEachIndexed { ri, row ->
             row.forEachIndexed { ci, n ->
@@ -271,9 +286,17 @@ object DrawerGridAnalyzer {
                 val vis = if (effectiveNominalH > 0) (r.height.toFloat() / effectiveNominalH).coerceAtMost(1f) else 1f
                 val safeArea = safeVisibleRect(r, noTouch)
                 val safeFrac = if (effectiveNominalH > 0 && safeArea != null) (safeArea.height.toFloat() / effectiveNominalH).coerceAtMost(1f) else 0f
-                val tap = safeArea?.let { s ->
-                    val pt = s.centerX to s.centerY
-                    if (gridBounds?.contains(pt.first, pt.second) == true && noTouch.none { it.contains(pt.first, pt.second) }) pt else null
+                val check = findCheckTarget(n)
+                val tap: Pair<Float, Float>? = if (gridHasChecks) {
+                    check?.let { c ->
+                        val cr = IntRect.of(c)
+                        // 체크 칸이 잘리지 않고(거의 정사각형) 그리드 안·터치 금지 밖에 있을 때만
+                        val notClipped = cr.width > 0 && cr.height >= cr.width * 0.8f
+                        val inside = gridBounds?.containsRect(cr, slack = 1) == true
+                        if (notClipped && inside && safePoint(cr.centerX, cr.centerY)) cr.centerX to cr.centerY else null
+                    }
+                } else {
+                    safeArea?.let { s -> (s.centerX to s.centerY).takeIf { safePoint(it.first, it.second) } }
                 }
                 cells.add(
                     GridCell(
@@ -285,6 +308,7 @@ object DrawerGridAnalyzer {
                         visibleFraction = vis,
                         safeFraction = safeFrac,
                         tapPoint = tap,
+                        tapOnCheck = gridHasChecks,
                         label = labelOf(n).ifEmpty { n.flatten().firstNotNullOfOrNull { c -> labelOf(c).takeIf { it.isNotEmpty() } }.orEmpty() }
                     )
                 )
@@ -306,7 +330,7 @@ object DrawerGridAnalyzer {
         }
         val isGrid = reason == "ok"
 
-        val toggles = if (isGrid) findToggleCandidates(visible, titleNode, screenWidth, screenHeight, density, gridBounds) else emptyList()
+        val toggles = if (isGrid) findToggleCandidates(visible, titleNode, screenWidth, screenHeight, density, gridBounds, cellRects.minOfOrNull { it.top } ?: 0) else emptyList()
 
         return GridInfo(
             isDrawerGrid = isGrid,
@@ -410,8 +434,11 @@ object DrawerGridAnalyzer {
             val r = IntRect.of(n)
             val dup = result.any { o ->
                 val or = IntRect.of(o)
-                abs(or.centerX - r.centerX) < r.width * 0.15f && abs(or.bottom - r.bottom) < max(4f, r.width * 0.15f) &&
+                val sameColumn = abs(or.left - r.left) < r.width * 0.15f && abs(or.right - r.right) < r.width * 0.15f
+                val samePlace = abs(or.centerX - r.centerX) < r.width * 0.15f && abs(or.bottom - r.bottom) < max(4f, r.width * 0.15f) &&
                     abs(or.top - r.top) < max(4f, r.width * 0.15f)
+                // 칸 안의 그림자 띠(#top_gradient) 같은 안쪽 노드, 또는 이미 고른 칸을 감싸는 바깥 노드
+                samePlace || (sameColumn && (or.containsRect(r, slack = 2) || r.containsRect(or, slack = 2)))
             }
             if (!dup) result.add(n)
         }
@@ -427,6 +454,13 @@ object DrawerGridAnalyzer {
     }
 
     private fun cellHasCheckable(n: UiNode): Boolean = n.flatten().any { it.isCheckable }
+
+    /** 칸 안의 체크 칸: 누를 수 있는 #check… 영역 우선, 없으면 CheckBox 자체 */
+    fun findCheckTarget(cell: UiNode): UiNode? {
+        val nodes = cell.flatten().filter { it !== cell && it.isVisibleToUser && it.width > 0 && it.height > 0 }
+        nodes.firstOrNull { it.isClickable && it.viewIdResourceName.orEmpty().substringAfter(":id/").lowercase().contains("check") }?.let { return it }
+        return nodes.firstOrNull { it.isCheckable }
+    }
 
     private val ordinalRegex = Regex("^\\d{1,3}$")
 
@@ -524,10 +558,11 @@ object DrawerGridAnalyzer {
         screenWidth: Int,
         screenHeight: Int,
         density: Float,
-        gridBounds: IntRect?
+        gridBounds: IntRect?,
+        firstCellTop: Int
     ): List<ToggleCandidate> {
         val out = ArrayList<ToggleCandidate>()
-        val headerBottom = gridBounds?.top?.takeIf { it > 0 } ?: (screenHeight * 0.2f).toInt()
+        val headerBottom = max(gridBounds?.top?.takeIf { it > 0 } ?: (screenHeight * 0.2f).toInt(), firstCellTop)
         // ① 접근성 라벨 '선택'
         visible.firstOrNull { n ->
             n.boundsBottom <= headerBottom + (4 * density) && n.isClickable && !AutomationSafetyDetector.isDestructiveNode(n) &&
@@ -548,10 +583,7 @@ object DrawerGridAnalyzer {
                 if (out.none { it.node?.nodeKey == third.nodeKey }) out.add(ToggleCandidate(ToggleMethod.ICON_ROW, third, third.centerX, third.centerY))
             }
         }
-        // ③ 오른쪽 끝에서 130dp 지점 (제목 줄 높이)
-        val y = titleRow?.centerY ?: (headerBottom * 0.5f)
-        val x = screenWidth - 130 * density
-        if (x > screenWidth * 0.4f && y > 0) out.add(ToggleCandidate(ToggleMethod.COORDINATE, null, x, y))
+        // ③ 좌표 추측은 하지 않는다 (실기기에서 '링크' 탭을 눌러 버림)
         return out
     }
 }

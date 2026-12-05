@@ -142,8 +142,8 @@ class DrawerGridAnalyzerTest {
         assertNull(info.downloadButton)
         assertTrue(info.titleFound)
         assertTrue(info.cells.all { it.selection == CellSelection.UNKNOWN })
-        // 라벨이 없으면 아이콘 줄(오른쪽에서 세 번째) → 좌표 순서
-        assertEquals(listOf(ToggleMethod.ICON_ROW, ToggleMethod.COORDINATE), info.toggleCandidates.map { it.method })
+        // 라벨이 없으면 아이콘 줄(오른쪽에서 세 번째)만. 좌표 추측은 하지 않는다
+        assertEquals(listOf(ToggleMethod.ICON_ROW), info.toggleCandidates.map { it.method })
         val third = info.toggleCandidates.first()
         assertTrue(third.x < spec.w - 2 * 56 * spec.density)
     }
@@ -177,8 +177,8 @@ class DrawerGridAnalyzerTest {
         assertEquals("사진 7", next.cells.first().node.contentDescription)
         // 누를 칸은 모두 터치 금지 영역 밖
         assertTrue(next.cells.all { c -> info.isSafeTapPoint(c.tapPoint!!.first, c.tapPoint!!.second) })
-        // 액션바에 가려진 마지막 줄은 막혀서 거기서 멈춘다
-        assertTrue(next.blockedByUntappable)
+        // 체크 칸만 누르고, 체크 칸이 액션바 쪽이면 누르지 않는다
+        assertTrue(next.cells.all { c -> c.tapOnCheck && c.tapPoint!!.second < spec.h - (48 + 64) * spec.density })
     }
 
     @Test

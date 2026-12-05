@@ -90,7 +90,9 @@ class KakaoBackupAccessibilityService : AccessibilityService() {
     private var batchCount = 0
     private var pendingScroll: PendingScroll? = null
     private var noChangeScrolls = 0
-    private var useGestureScroll = false
+    // GridView의 접근성 스크롤은 한 화면을 통째로 넘겨 선택한 칸이 사라지므로 처음부터 짧게 끌어서 넘긴다
+    private var useGestureScroll = true
+    private var nudgedBack = false
     private var backwardRecovery = false
 
     private var downloadStartedAt = 0L
@@ -169,6 +171,8 @@ class KakaoBackupAccessibilityService : AccessibilityService() {
         pendingScroll = null
         noChangeScrolls = 0
         backwardRecovery = false
+        nudgedBack = false
+        useGestureScroll = true
         downloadStableTicks = 0
     }
 
@@ -265,9 +269,10 @@ class KakaoBackupAccessibilityService : AccessibilityService() {
     private suspend fun onEnterSelect(root: UiNode, info: GridInfo, registry: Map<String, AccessibilityNodeInfo>) {
         val now = System.currentTimeMillis()
         if (info.isDrawerGrid) {
-            val headerChanged = headerSignatureBeforeToggle != null && headerSignature(root, info) != headerSignatureBeforeToggle
-            if (info.isSelectMode || (toggleTriedAtMs > 0 && now - toggleTriedAtMs >= TOGGLE_SETTLE_MS && headerChanged)) {
-                selectModeAssumed = !info.isSelectMode
+            // 화면 윗부분이 바뀐 것만으로 선택 모드라고 짐작하지 않는다 (실기기에서 사진 보기가 열림).
+            // 체크 칸·저장 버튼 같은 확실한 단서가 보일 때만 진행한다.
+            if (info.isSelectMode) {
+                selectModeAssumed = false
                 toggleTriedAtMs.takeIf { it > 0 }?.let { lastToggleMethod?.let { m -> workedToggleMethod = m } }
                 if (!dumpedSelectModeFirstSeen) {
                     dumpedSelectModeFirstSeen = true
@@ -415,6 +420,16 @@ class KakaoBackupAccessibilityService : AccessibilityService() {
         }
         val requestedSoFar = AutomationRuntimeController.state.value.drawerRequestedCount
         val hadSelectedVisible = info.selectedCells.isNotEmpty()
+        // 처음(또는 이어서 하기) 맨 윗줄 체크 칸이 화면 위로 잘려 있으면, 건너뛰지 않도록 한 번 살짝 내려서 다시 본다
+        if (!hadSelectedVisible && next.blockedByUntappable && batch == 0) {
+            if (!nudgedBack) {
+                nudgedBack = true
+                scrollBackSmall(info)
+                return
+            }
+            halt("first_row_hidden", "맨 윗줄 사진의 체크 칸이 가려져 있어 멈췄어요. 화면을 손가락으로 조금 내려서 맨 윗줄이 다 보이게 한 뒤 '이어서 하기'를 눌러 주세요.", root, info)
+            return
+        }
         if (!hadSelectedVisible && (batch > 0 || requestedSoFar > 0) && info.anyCellStateReadable) {
             halt("lost_position", "어디까지 골랐는지 화면에서 확인하지 못해 멈췄어요. 아직 저장 안 된 사진이 화면 맨 위에 오도록 올린 뒤 '이어서 하기'를 눌러 주세요.", root, info)
             return
@@ -763,13 +778,14 @@ class KakaoBackupAccessibilityService : AccessibilityService() {
                 return if (real.performAction(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD)) false else null
             }
         }
-        // 짧게 끌기: 터치 금지 영역을 피한 그리드 안쪽에서 보이는 높이의 절반만큼
+        // 짧게 끌기: 터치 금지 영역을 피한 그리드 안쪽에서 보이는 높이의 절반만큼.
+        // 사진 위가 아니라 칸 사이 틈에서 끌어 사진이 눌리지 않게 한다.
         val grid = info.gridBounds ?: return null
         val safeBottom = info.noTouchZones.filter { it.width > grid.width * 0.5f && it.top > grid.centerY }.minOfOrNull { it.top } ?: grid.bottom
         val usable = (safeBottom - grid.top).coerceAtLeast(1)
         val startY = grid.top + usable * 0.80f
         val endY = startY - usable * 0.50f
-        val x = grid.left + grid.width * 0.5f
+        val x = columnGapX(info) ?: (grid.left + grid.width * 0.5f)
         if (!info.isSafeTapPoint(x, startY)) return null
         val path = Path().apply {
             moveTo(x, startY)
@@ -779,6 +795,28 @@ class KakaoBackupAccessibilityService : AccessibilityService() {
             .addStroke(GestureDescription.StrokeDescription(path, 0L, SWIPE_DURATION_MS))
             .build()
         return if (dispatchAndAwait(gesture)) true else null
+    }
+
+    /** 첫째·둘째 열 사이 틈의 x 좌표 (틈이 3px 이상일 때) */
+    private fun columnGapX(info: GridInfo): Float? {
+        val row = info.cells.groupBy { it.row }.values.firstOrNull { it.size >= 2 } ?: return null
+        val a = row[0].bounds
+        val b = row[1].bounds
+        return if (b.left - a.right >= 3) (a.right + b.left) / 2f else null
+    }
+
+    /** 위로 살짝(보이는 높이의 25%) 되돌리기 */
+    private suspend fun scrollBackSmall(info: GridInfo): Boolean {
+        val grid = info.gridBounds ?: return false
+        val x = columnGapX(info) ?: (grid.left + grid.width * 0.5f)
+        val startY = grid.top + grid.height * 0.30f
+        val endY = startY + grid.height * 0.25f
+        if (!info.isSafeTapPoint(x, startY)) return false
+        val path = Path().apply {
+            moveTo(x, startY)
+            lineTo(x, endY)
+        }
+        return dispatchAndAwait(GestureDescription.Builder().addStroke(GestureDescription.StrokeDescription(path, 0L, SWIPE_DURATION_MS)).build())
     }
 
     private suspend fun dispatchAndAwait(gesture: GestureDescription): Boolean = suspendCancellableCoroutine { cont ->
