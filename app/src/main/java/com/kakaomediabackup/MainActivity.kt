@@ -436,6 +436,11 @@ class MainActivity : ComponentActivity() {
             })
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
+        android.widget.Toast.makeText(
+            this,
+            "'설치된 앱' → '카카오톡 사진 백업' → 스위치를 켜 주세요",
+            android.widget.Toast.LENGTH_LONG
+        ).show()
         val ok = runCatching { startActivity(detailIntent) }.isSuccess
         if (!ok) runCatching { startActivity(listIntent) }
     }
