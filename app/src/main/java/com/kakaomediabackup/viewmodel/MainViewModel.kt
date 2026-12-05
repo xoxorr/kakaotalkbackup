@@ -149,6 +149,17 @@ class MainViewModel(
         )
         val previouslyEnabled = _isAccessibilityEnabled.value
         _isAccessibilityEnabled.value = a11yEnabled
+        if (!previouslyEnabled && a11yEnabled && _showAccessibilityDisclosure.value) {
+            _showAccessibilityDisclosure.value = false
+            viewModelScope.launch {
+                _uiEffects.send(
+                    UiEffect.ShowMessageDialog(
+                        title = "✅ 자동 선택 권한이 켜졌어요",
+                        message = "이제 '전체 백업 시작' 버튼을 누르시면 자동으로 백업이 진행됩니다."
+                    )
+                )
+            }
+        }
         _isKakaoInstalled.value = FormatUtils.isPackageInstalled(appContext, "com.kakao.talk")
 
         // 도중에 시스템 설정에서 접근성 권한이 해제된 경우 자동화 세션을 즉시 안전 종료

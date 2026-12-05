@@ -88,12 +88,21 @@ object FormatUtils {
         val enabledServices = am.getEnabledAccessibilityServiceList(AccessibilityServiceInfo.FEEDBACK_ALL_MASK)
         val expectedComponentPrefix = "${context.packageName}/${serviceClass.name}"
         val expectedShortPrefix = "${context.packageName}/.${serviceClass.simpleName}"
-        return enabledServices.any { info ->
+        val viaManager = enabledServices.any { info ->
             val id = info.id ?: ""
             id.equals(expectedComponentPrefix, ignoreCase = true) ||
                 id.equals(expectedShortPrefix, ignoreCase = true) ||
                 id.contains(serviceClass.name, ignoreCase = true)
         }
+        if (viaManager) return true
+        val secure = runCatching {
+            android.provider.Settings.Secure.getString(
+                context.contentResolver,
+                android.provider.Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES
+            )
+        }.getOrNull().orEmpty()
+        return secure.split(':').any { it.contains(serviceClass.name, ignoreCase = true) ||
+            it.equals(expectedShortPrefix, ignoreCase = true) }
     }
 
     /**
