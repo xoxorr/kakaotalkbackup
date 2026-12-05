@@ -418,12 +418,26 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun openSystemAccessibilitySettings() {
-        runCatching {
-            val intent = Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS).apply {
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            }
-            startActivity(intent)
+        val component = android.content.ComponentName(
+            this,
+            com.kakaomediabackup.service.KakaoBackupAccessibilityService::class.java
+        )
+        // 1) 서비스 상세(켜기 스위치) 화면으로 바로 이동 (Android 14+ 공식 액션, 일부 기기는 이전 버전도 지원)
+        val detailIntent = Intent("android.settings.ACCESSIBILITY_DETAILS_SETTINGS").apply {
+            putExtra(Intent.EXTRA_COMPONENT_NAME, component.flattenToString())
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
+        // 2) 목록 화면에서 해당 항목을 강조하는 방식 (AOSP/Samsung 일부)
+        val listIntent = Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS).apply {
+            val key = component.flattenToString()
+            putExtra(":settings:fragment_args_key", key)
+            putExtra(":settings:show_fragment_args", android.os.Bundle().apply {
+                putString(":settings:fragment_args_key", key)
+            })
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        val ok = runCatching { startActivity(detailIntent) }.isSuccess
+        if (!ok) runCatching { startActivity(listIntent) }
     }
 
     private fun launchKakaoTalk() {
