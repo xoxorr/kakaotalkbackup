@@ -103,6 +103,8 @@ class BackupUploadWorker(
             .setSmallIcon(R.drawable.ic_cloud_backup)
             .setContentTitle("카카오톡 사진 백업 진행 중")
             .setContentText(contentText)
+            .setProgress(0, 0, true)
+            .setOnlyAlertOnce(true)
             .setContentIntent(openPendingIntent)
             .setOngoing(true)
             .addAction(0, "백업 중단하기", stopPendingIntent)

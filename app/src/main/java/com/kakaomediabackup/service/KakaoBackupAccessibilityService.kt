@@ -67,7 +67,21 @@ class KakaoBackupAccessibilityService : AccessibilityService() {
                 return
             }
             is AutomationSafetyDetector.SafetyVerdict.HaltUnexpectedApp -> {
-                haltAndPersistReason(session.activeJobId, safety.userMessage)
+                val pkg = safety.packageName
+                val isSystemOverlay = pkg.startsWith("com.android.") ||
+                    pkg.startsWith("com.samsung.") ||
+                    pkg.startsWith("com.sec.") ||
+                    pkg.startsWith("com.google.android.inputmethod") ||
+                    pkg == "com.google.android.googlequicksearchbox"
+                if (isSystemOverlay) {
+                    // 상태바·키보드·런처 등 시스템 창은 잠깐 나타날 수 있으므로 건너뛰고 다음 이벤트를 기다림
+                    consecutiveUnknownOrStallCount++
+                    if (consecutiveUnknownOrStallCount >= MAX_CONSECUTIVE_UNKNOWN_SCREENS) {
+                        haltAndPersistReason(session.activeJobId, "${safety.userMessage} (화면: $pkg)")
+                    }
+                } else {
+                    haltAndPersistReason(session.activeJobId, "${safety.userMessage} (화면: $pkg)")
+                }
                 return
             }
             is AutomationSafetyDetector.SafetyVerdict.SelectionLimitDialogDetected -> {
