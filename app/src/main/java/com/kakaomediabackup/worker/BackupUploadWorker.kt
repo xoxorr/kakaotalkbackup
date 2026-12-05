@@ -123,7 +123,7 @@ class BackupUploadWorker(
 
     companion object {
         const val KEY_JOB_ID = "key_backup_job_id"
-        private const val CHANNEL_ID = "kakao_media_backup_progress"
+        const val CHANNEL_ID = "kakao_media_backup_progress"
         private const val NOTIFICATION_ID = 4102
 
         fun ensureNotificationChannel(context: Context) {

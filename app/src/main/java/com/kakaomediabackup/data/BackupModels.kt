@@ -74,6 +74,9 @@ enum class AutomationStage(val koreanDescription: String) {
     SCROLLING_FOR_MORE("다음 사진과 동영상을 찾고 있어요"),
     SHARING_SELECTED_BATCH("선택한 사진·동영상을 백업 앱으로 보내고 있어요"),
     SELECTING_SHARE_TARGET("백업 앱으로 전달을 완료하고 있어요"),
+    WAITING_FOR_DRAWER_SCREEN("카카오톡 '사진/동영상' 전체 화면을 기다리고 있어요"),
+    DOWNLOADING_BATCH("카카오톡이 사진을 휴대폰에 저장하고 있어요"),
+    MOVING_FILES("저장된 사진을 백업 폴더로 옮기고 있어요"),
     PAUSED("자동 선택이 잠시 멈추었어요"),
     STOPPED_BY_SAFETY("안전을 위해 자동 조작을 멈추었어요"),
     COMPLETED("카카오톡 미디어 수집을 마쳤어요")

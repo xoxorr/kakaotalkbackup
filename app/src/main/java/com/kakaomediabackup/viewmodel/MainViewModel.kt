@@ -38,6 +38,13 @@ import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 
 import com.kakaomediabackup.BuildConfig
+import com.kakaomediabackup.data.AutomationStage
+import com.kakaomediabackup.media.DrawerFileMover
+import com.kakaomediabackup.repository.DrawerSessionStore
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+
+const val DRAWER_JOB_PREFIX = "drawer_"
 
 enum class AppDestination {
     HOME,
@@ -45,7 +52,9 @@ enum class AppDestination {
     COMPLETE,
     HISTORY,
     GUIDE,
-    SETTINGS
+    SETTINGS,
+    DRAWER_PROGRESS,
+    DRAWER_COMPLETE
 }
 
 sealed class UiEffect {
@@ -53,6 +62,7 @@ sealed class UiEffect {
     data object OpenAccessibilitySettings : UiEffect()
     data object LaunchKakaoTalkApp : UiEffect()
     data object OpenGooglePhotosApp : UiEffect()
+    data object OpenAllFilesAccessSettings : UiEffect()
     data object LaunchMultiMediaPicker : UiEffect()
     data class ShowMessageDialog(
         val title: String,
@@ -87,6 +97,18 @@ class MainViewModel(
 
     private val _showAccessibilityDisclosure = MutableStateFlow(false)
     val showAccessibilityDisclosure: StateFlow<Boolean> = _showAccessibilityDisclosure.asStateFlow()
+
+    private val drawerStore = DrawerSessionStore(appContext)
+    private val drawerMover = DrawerFileMover(appContext)
+
+    private val _hasAllFilesAccess = MutableStateFlow(false)
+    val hasAllFilesAccess: StateFlow<Boolean> = _hasAllFilesAccess.asStateFlow()
+
+    private val _drawerFolderName = MutableStateFlow(drawerStore.folderName)
+    val drawerFolderName: StateFlow<String> = _drawerFolderName.asStateFlow()
+
+    private val _drawerMoving = MutableStateFlow(false)
+    val drawerMoving: StateFlow<Boolean> = _drawerMoving.asStateFlow()
 
     private val _stagingBytes = MutableStateFlow(0L)
     val stagingBytes: StateFlow<Long> = _stagingBytes.asStateFlow()
@@ -125,7 +147,21 @@ class MainViewModel(
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
 
     init {
+        drawerStore.load()?.let { AutomationRuntimeController.restoreDrawerSnapshot(it) }
         refreshEnvironmentStatus()
+        // 사진/동영상 전체 화면 백업: 단계가 바뀌면 알맞은 화면으로 이동
+        viewModelScope.launch {
+            var prevStage: AutomationStage? = null
+            AutomationRuntimeController.state.collect { s ->
+                if (s.activeJobId?.startsWith(DRAWER_JOB_PREFIX) == true && s.stage != prevStage) {
+                    when {
+                        s.stage == AutomationStage.COMPLETED && prevStage != null -> _destination.value = AppDestination.DRAWER_COMPLETE
+                        s.stage == AutomationStage.STOPPED_BY_SAFETY && prevStage != null -> _destination.value = AppDestination.DRAWER_PROGRESS
+                    }
+                    prevStage = s.stage
+                }
+            }
+        }
         // 진행 중이던 백업이 완료 상태로 전환되면 진행 화면에서 완료 화면으로 자연스럽게 이동
         viewModelScope.launch {
             focusedJobState.collect { job ->
@@ -161,6 +197,7 @@ class MainViewModel(
             }
         }
         _isKakaoInstalled.value = FormatUtils.isPackageInstalled(appContext, "com.kakao.talk")
+        _hasAllFilesAccess.value = drawerMover.hasAllFilesAccess()
 
         // 도중에 시스템 설정에서 접근성 권한이 해제된 경우 자동화 세션을 즉시 안전 종료
         if (previouslyEnabled && !a11yEnabled && AutomationRuntimeController.state.value.isUserArmed) {
@@ -577,6 +614,115 @@ class MainViewModel(
             it.status == MediaStatus.PENDING &&
                 it.failureReason == BackupRepository.DUPLICATE_CHOICE_MARKER
         }
+    }
+
+    // =============================================================================================
+    // 사진/동영상 전체 화면(톡서랍) 300개씩 저장
+    // =============================================================================================
+
+    fun startDrawerBackup() {
+        viewModelScope.launch {
+            refreshEnvironmentStatus()
+            if (!_isAccessibilityEnabled.value) {
+                _showAccessibilityDisclosure.value = true
+                return@launch
+            }
+            if (!_isKakaoInstalled.value) {
+                _uiEffects.send(UiEffect.ShowMessageDialog("카카오톡이 없어요", "이 휴대폰에서 카카오톡을 찾지 못했어요."))
+                return@launch
+            }
+            drawerStore.clear()
+            AutomationRuntimeController.startUserInitiatedSession(
+                jobId = DRAWER_JOB_PREFIX + System.currentTimeMillis(),
+                initialMaxBatchSize = AutomationRuntimeController.MAX_BATCH_LIMIT
+            )
+            AutomationRuntimeController.updateDrawer {
+                it.copy(
+                    stage = AutomationStage.WAITING_FOR_DRAWER_SCREEN,
+                    drawerStatusText = "카카오톡에서 '사진/동영상' 전체 화면을 열어 주세요."
+                )
+            }
+            drawerStore.save(AutomationRuntimeController.state.value)
+            _destination.value = AppDestination.DRAWER_PROGRESS
+            _uiEffects.send(UiEffect.LaunchKakaoTalkApp)
+        }
+    }
+
+    fun resumeDrawerBackup() {
+        viewModelScope.launch {
+            refreshEnvironmentStatus()
+            if (!_isAccessibilityEnabled.value) {
+                _showAccessibilityDisclosure.value = true
+                return@launch
+            }
+            AutomationRuntimeController.resumeSession()
+            drawerStore.save(AutomationRuntimeController.state.value)
+            _destination.value = AppDestination.DRAWER_PROGRESS
+            _uiEffects.send(UiEffect.LaunchKakaoTalkApp)
+        }
+    }
+
+    fun pauseDrawerBackup() {
+        AutomationRuntimeController.pauseSession()
+        drawerStore.save(AutomationRuntimeController.state.value)
+    }
+
+    /** 그만하고 정리하기: 지금까지 저장된 파일을 옮기고 완료 화면으로. */
+    fun finishDrawerBackup() {
+        viewModelScope.launch {
+            AutomationRuntimeController.pauseSession()
+            moveDrawerFilesInternal()
+            AutomationRuntimeController.completeDrawerSession("여기까지 저장하고 마쳤어요.")
+            drawerStore.save(AutomationRuntimeController.state.value)
+            _destination.value = AppDestination.DRAWER_COMPLETE
+        }
+    }
+
+    fun moveDrawerFilesNow() {
+        viewModelScope.launch {
+            refreshEnvironmentStatus()
+            if (!_hasAllFilesAccess.value) {
+                _uiEffects.send(UiEffect.OpenAllFilesAccessSettings)
+                return@launch
+            }
+            val moved = moveDrawerFilesInternal()
+            _uiEffects.send(
+                UiEffect.ShowMessageDialog(
+                    "옮기기 끝",
+                    if (moved == null) "옮길 수 없었어요. 잠시 뒤 다시 해 주세요." else "새로 옮긴 사진·동영상: ${moved.moved}개\n옮기지 못한 것: ${moved.failed}개"
+                )
+            )
+        }
+    }
+
+    private suspend fun moveDrawerFilesInternal(): DrawerFileMover.MoveResult? {
+        val st = AutomationRuntimeController.state.value
+        if (st.drawerSessionStartMs <= 0L) return null
+        _drawerMoving.value = true
+        val r = withContext(Dispatchers.IO) {
+            runCatching { drawerMover.moveNewFiles(st.drawerSessionStartMs, drawerStore.folderName) }.getOrNull()
+        }
+        _drawerMoving.value = false
+        if (r != null) {
+            AutomationRuntimeController.updateDrawer {
+                it.copy(
+                    drawerMovedCount = it.drawerMovedCount + r.moved,
+                    drawerMoveFailedCount = it.drawerMoveFailedCount + r.failed,
+                    drawerMoveSkippedNoPermission = r.skippedNoPermission
+                )
+            }
+            drawerStore.save(AutomationRuntimeController.state.value)
+        }
+        return r
+    }
+
+    fun setDrawerFolderName(name: String) {
+        drawerStore.folderName = name
+        _drawerFolderName.value = drawerStore.folderName
+    }
+
+    fun requestAllFilesAccess() {
+        viewModelScope.launch { _uiEffects.send(UiEffect.OpenAllFilesAccessSettings) }
     }
 
     class Factory(

@@ -2,430 +2,826 @@ package com.kakaomediabackup.service
 
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.content.Intent
 import android.graphics.Path
+import android.os.Build
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
-import com.kakaomediabackup.KakaoMediaBackupApp
+import androidx.core.app.NotificationCompat
+import com.kakaomediabackup.MainActivity
 import com.kakaomediabackup.R
 import com.kakaomediabackup.automation.AutomationRuntimeController
 import com.kakaomediabackup.automation.AutomationSafetyDetector
-import com.kakaomediabackup.automation.KakaoScreenType
-import com.kakaomediabackup.automation.KakaoUiAdapter
-import com.kakaomediabackup.automation.KakaoUiAdapterRegistry
-import com.kakaomediabackup.automation.NodeLookupResult
-import com.kakaomediabackup.automation.RelativePoint
+import com.kakaomediabackup.automation.CellSelection
+import com.kakaomediabackup.automation.DrawerGridAnalyzer
+import com.kakaomediabackup.automation.GridCell
+import com.kakaomediabackup.automation.GridInfo
+import com.kakaomediabackup.automation.IntRect
+import com.kakaomediabackup.automation.ToggleCandidate
+import com.kakaomediabackup.automation.ToggleMethod
+import com.kakaomediabackup.automation.UiDumpFormatter
 import com.kakaomediabackup.automation.UiNode
 import com.kakaomediabackup.data.AutomationStage
+import com.kakaomediabackup.media.DrawerFileMover
+import com.kakaomediabackup.repository.DrawerSessionStore
 import com.kakaomediabackup.util.SafeLog
+import com.kakaomediabackup.worker.BackupUploadWorker
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-import java.util.concurrent.atomic.AtomicLong
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withContext
+import kotlin.coroutines.resume
 
 /**
- * 카카오톡 사진·동영상 자동 수집을 위한 Android AccessibilityService.
+ * 카카오톡 '사진/동영상' 전체 화면(톡서랍)에서 사진을 300개씩 골라 카카오톡 저장 버튼으로 내려받는 접근성 서비스.
  *
- * 안전 보장 규칙:
- * 1. 사용자가 동의하고 '전체 사진·동영상 백업' 버튼을 직접 누른 세션(isUserArmed == true)에서만 작동한다.
- * 2. 잠금/로그인/결제/예상치 못한 앱 화면이 나타나면 즉시 중단하고 사용자에게 안내한다.
- * 3. 삭제/나가기 등 원본 훼손 버튼은 절대 클릭하지 않는다.
- * 4. 모든 수집이 끝나거나 더 이상 새 채팅방·미디어가 없으면 자동으로 수집 세션을 종료한다.
+ * 동작 순서 (700ms마다 화면을 읽는 루프)
+ *  WAIT_GRID    : 사용자가 '사진/동영상' 전체 화면을 직접 열 때까지 아무것도 누르지 않고 기다린다.
+ *  ENTER_SELECT : 상단 체크 버튼으로 선택 모드를 켠다 (라벨 → 아이콘 줄 → 좌표 순서로 시도).
+ *  SELECTING    : 읽는 순서대로 칸을 누르고, 더 없으면 스크롤한다. 300개가 차거나 목록 끝이면 저장.
+ *  DOWNLOADING  : 저장 버튼을 누르고 끝날 때까지 기다린 뒤, 새 파일을 전용 폴더로 옮기고 SELECTING으로 돌아간다.
+ *
+ * 안전 장치
+ *  - 사용자가 앱에서 '백업 시작'을 누른 세션(isUserArmed)에서만 움직인다.
+ *  - 그리드가 아니면 누르지 않는다. 위험 버튼(삭제·나가기 등)은 절대 누르지 않는다.
+ *  - 그리드 위에 겹친 버튼·하단 액션바 영역은 터치 금지. 저장 버튼은 라벨로만 찾고 좌표로 추측하지 않는다.
+ *  - 첫 탭은 1개만 누르고 선택 표시가 읽히는지 확인한 뒤 진행한다.
+ *  - 예상과 다르면 멈추고 Download/KakaoMediaBackup/ui_dump_*.txt 진단 기록을 남긴다.
  */
 class KakaoBackupAccessibilityService : AccessibilityService() {
 
+    private enum class Phase { WAIT_GRID, ENTER_SELECT, SELECTING, DOWNLOADING }
+
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
-    private val lastActionEpochMs = AtomicLong(0L)
-    private var consecutiveUnknownOrStallCount = 0
-    private var consecutiveEmptyScrollCount = 0
-    private var moreMenuClickCount = 0
+    private var loopJob: Job? = null
+    private val store by lazy { DrawerSessionStore(applicationContext) }
+    private val mover by lazy { DrawerFileMover(applicationContext) }
+
+    // ---- 루프 상태 ----
+    private var phase = Phase.WAIT_GRID
+    private var notKakaoTicks = 0
+    private var gridLostTicks = 0
+    private var dumpedGridFirstSeen = false
+    private var dumpedSelectModeFirstSeen = false
+
+    private val triedToggleMethods = HashSet<ToggleMethod>()
+    private var workedToggleMethod: ToggleMethod? = null
+    private var toggleTriedAtMs = 0L
+    private var headerSignatureBeforeToggle: String? = null
+    private var selectModeAssumed = false
+
+    private var firstTapVerified = false
+    private var pendingVerify: PendingVerify? = null
+    private var verifyRetries = 0
+    private var lastTappedBounds: IntRect? = null
+    private var lastActionWasCellTap = false
+    private var forceDownloadNext = false
+
+    /** 묶음 저장 직전 마지막 선택 칸의 위치 (그리드 위쪽 기준 상대 좌표) */
+    private var anchor: IntRect? = null
+    private var batchCount = 0
+    private var pendingScroll: PendingScroll? = null
+    private var noChangeScrolls = 0
+    private var useGestureScroll = false
+    private var backwardRecovery = false
+
+    private var downloadStartedAt = 0L
+    private var downloadSawProgress = false
+    private var downloadStableTicks = 0
+    private var downloadConfirmClicks = 0
+    private var downloadBatchCount = 0
+    private var downloadIsFinal = false
+    @Volatile private var lastSavedToastAt = 0L
+
+    private data class PendingVerify(val bounds: List<IntRect>, val prevCountText: Int?, val prevSelectedVisible: Int)
+    private data class PendingScroll(val fingerprint: String, val prevCountText: Int?, val hadSelectedVisible: Boolean, val usedGesture: Boolean)
+
+    override fun onServiceConnected() {
+        super.onServiceConnected()
+        serviceScope.launch {
+            AutomationRuntimeController.state.collect { s ->
+                if (s.isUserArmed && !s.isPaused && loopJob?.isActive != true) {
+                    loopJob = serviceScope.launch { runLoop() }
+                }
+            }
+        }
+    }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
-        val session = AutomationRuntimeController.state.value
-        if (!session.isUserArmed || session.isPaused) return
-
-        val now = System.currentTimeMillis()
-        if (now - lastActionEpochMs.get() < MIN_ACTION_INTERVAL_MS) return
-
-        val rootInfo = rootInActiveWindow ?: return
-        val nodeRegistry = HashMap<String, AccessibilityNodeInfo>()
-        val snapshot = UiNode.fromAccessibilityNode(rootInfo, nodeRegistry) ?: return
-
-        // 본인 앱이 포그라운드에 있는 동안에는 조작하지 않음
-        if (snapshot.packageName == packageName) return
-
-        lastActionEpochMs.set(now)
-
-        // 1. 안전 검사 우선 수행
-        when (val safety = AutomationSafetyDetector.inspectScreen(snapshot)) {
-            is AutomationSafetyDetector.SafetyVerdict.HaltLoginOrLockScreen -> {
-                haltAndPersistReason(session.activeJobId, safety.userMessage)
-                return
+        // 화면 판단은 루프가 한다. 여기서는 카카오톡 토스트("저장되었습니다")만 기억한다.
+        if (event?.eventType == AccessibilityEvent.TYPE_NOTIFICATION_STATE_CHANGED &&
+            event.packageName?.toString() == KAKAO_PACKAGE
+        ) {
+            val text = event.text?.joinToString(" ").orEmpty()
+            if (text.contains("저장") || text.contains("다운로드") || text.contains("완료")) {
+                lastSavedToastAt = System.currentTimeMillis()
             }
-            is AutomationSafetyDetector.SafetyVerdict.HaltPaymentOrSensitiveScreen -> {
-                haltAndPersistReason(session.activeJobId, safety.userMessage)
-                return
+        }
+    }
+
+    // =============================================================================================
+    // 루프
+    // =============================================================================================
+
+    private suspend fun runLoop() {
+        resetEngine()
+        AutomationRuntimeController.updateDrawer {
+            it.copy(
+                stage = AutomationStage.WAITING_FOR_DRAWER_SCREEN,
+                drawerStatusText = "카카오톡에서 '사진/동영상' 전체 화면을 열어 주세요."
+            )
+        }
+        while (serviceScope.isActive) {
+            val s = AutomationRuntimeController.state.value
+            if (!s.isUserArmed || s.isPaused) break
+            runCatching { tick() }.onFailure { e ->
+                SafeLog.e("A11y", "tick failed", e)
+                halt("internal_error", "앱 내부 오류로 멈췄어요. '이어서 하기'를 눌러 다시 시도해 주세요.", null, null)
             }
-            is AutomationSafetyDetector.SafetyVerdict.HaltUnexpectedApp -> {
-                val pkg = safety.packageName
-                val isSystemOverlay = pkg.startsWith("com.android.") ||
-                    pkg.startsWith("com.samsung.") ||
-                    pkg.startsWith("com.sec.") ||
-                    pkg.startsWith("com.google.android.inputmethod") ||
-                    pkg == "com.google.android.googlequicksearchbox"
-                if (isSystemOverlay) {
-                    // 상태바·키보드·런처 등 시스템 창은 잠깐 나타날 수 있으므로 건너뛰고 다음 이벤트를 기다림
-                    consecutiveUnknownOrStallCount++
-                    if (consecutiveUnknownOrStallCount >= MAX_CONSECUTIVE_UNKNOWN_SCREENS) {
-                        haltAndPersistReason(session.activeJobId, "${safety.userMessage} (화면: $pkg)")
+            delay(TICK_MS)
+        }
+    }
+
+    private fun resetEngine() {
+        phase = Phase.WAIT_GRID
+        notKakaoTicks = 0
+        gridLostTicks = 0
+        triedToggleMethods.clear()
+        toggleTriedAtMs = 0L
+        headerSignatureBeforeToggle = null
+        selectModeAssumed = false
+        firstTapVerified = false
+        pendingVerify = null
+        verifyRetries = 0
+        lastTappedBounds = null
+        lastActionWasCellTap = false
+        forceDownloadNext = false
+        anchor = null
+        batchCount = 0
+        pendingScroll = null
+        noChangeScrolls = 0
+        backwardRecovery = false
+        downloadStableTicks = 0
+    }
+
+    private suspend fun tick() {
+        val registry = HashMap<String, AccessibilityNodeInfo>()
+        val root = UiNode.fromAccessibilityNode(rootInActiveWindow, registry)
+        val pkg = root?.packageName.orEmpty()
+
+        if (root == null || pkg != KAKAO_PACKAGE) {
+            if (phase == Phase.WAIT_GRID) return
+            // 저장 중에는 카카오톡이 시스템 창(권한·알림)을 잠깐 띄울 수 있으므로 1분까지 기다린다
+            notKakaoTicks++
+            if (notKakaoTicks >= LEFT_KAKAO_TICKS) {
+                halt("left_kakao", "카카오톡 화면을 1분 넘게 벗어나서 멈췄어요. 카카오톡 '사진/동영상' 화면으로 돌아간 뒤 '이어서 하기'를 눌러 주세요.", root, null)
+            }
+            return
+        }
+        notKakaoTicks = 0
+
+        val dm = resources.displayMetrics
+        val screenW = maxOf(dm.widthPixels, root.boundsRight)
+        val screenH = maxOf(dm.heightPixels, root.boundsBottom)
+        val info = DrawerGridAnalyzer.analyze(root, screenW, screenH, dm.density)
+
+        // ---- 안전 검사 (기다리는 동안에는 아무것도 누르지 않으므로 멈추지 않는다) ----
+        if (phase != Phase.WAIT_GRID) {
+            when (val v = AutomationSafetyDetector.inspectScreen(root)) {
+                is AutomationSafetyDetector.SafetyVerdict.HaltLoginOrLockScreen -> {
+                    val tag = if (root.flatten().any { it.isPassword }) "password" else "lock_or_login"
+                    halt(tag, v.userMessage, root, info)
+                    return
+                }
+                is AutomationSafetyDetector.SafetyVerdict.HaltPaymentOrSensitiveScreen -> {
+                    // 그리드 화면 안의 파일명·채팅방 이름에 같은 단어가 있을 수 있어 그리드가 아닐 때만 멈춘다
+                    if (!info.isDrawerGrid) {
+                        halt("payment", v.userMessage, root, info)
+                        return
                     }
-                } else {
-                    haltAndPersistReason(session.activeJobId, "${safety.userMessage} (화면: $pkg)")
                 }
-                return
-            }
-            is AutomationSafetyDetector.SafetyVerdict.SelectionLimitDialogDetected -> {
-                safety.detectedLimit?.let { limit ->
-                    AutomationRuntimeController.updateDynamicBatchLimit(limit)
-                    persistDetectedLimit(limit)
+                is AutomationSafetyDetector.SafetyVerdict.SelectionLimitDialogDetected -> {
+                    if (phase == Phase.SELECTING || phase == Phase.DOWNLOADING) {
+                        v.detectedLimit?.let { limit -> AutomationRuntimeController.updateDynamicBatchLimit(limit) }
+                        v.confirmButtonNode?.let { clickNode(it, registry) }
+                        forceDownloadNext = true
+                        pendingVerify = null
+                    }
+                    return
                 }
-                safety.confirmButtonNode?.let { performClickOnNode(it, nodeRegistry) }
-                return
+                is AutomationSafetyDetector.SafetyVerdict.ExpiredMediaDialogDetected -> {
+                    v.confirmButtonNode?.let { clickNode(it, registry) }
+                    return
+                }
+                else -> Unit
             }
-            is AutomationSafetyDetector.SafetyVerdict.ExpiredMediaDialogDetected -> {
-                safety.confirmButtonNode?.let { performClickOnNode(it, nodeRegistry) }
-                return
-            }
-            AutomationSafetyDetector.SafetyVerdict.SafeToProceed -> Unit
         }
 
-        val adapter = resolveCurrentKakaoAdapter()
-        val screenType = adapter.detectCurrentScreenType(snapshot)
+        info.totalCount?.let { total ->
+            if (total != AutomationRuntimeController.state.value.drawerTotalCount) {
+                AutomationRuntimeController.updateDrawer { it.copy(drawerTotalCount = total) }
+            }
+        }
 
-        when (screenType) {
-            KakaoScreenType.SYSTEM_SHARE_CHOOSER -> {
-                consecutiveUnknownOrStallCount = 0
-                handleSystemShareChooser(snapshot, adapter, nodeRegistry)
-            }
-            KakaoScreenType.MEDIA_ARCHIVE_GRID -> {
-                consecutiveUnknownOrStallCount = 0
-                handleMediaArchiveGrid(snapshot, adapter, nodeRegistry)
-            }
-            KakaoScreenType.CHAT_DRAWER_MENU -> {
-                consecutiveUnknownOrStallCount = 0
-                handleChatDrawerMenu(snapshot, adapter, nodeRegistry)
-            }
-            KakaoScreenType.CHAT_ROOM_CONVERSATION -> {
-                consecutiveUnknownOrStallCount = 0
-                handleChatRoomConversation(snapshot, adapter, nodeRegistry)
-            }
-            KakaoScreenType.MAIN_CHAT_TAB -> {
-                consecutiveUnknownOrStallCount = 0
-                handleMainChatTab(snapshot, adapter, nodeRegistry)
-            }
-            KakaoScreenType.MAIN_OTHER_TAB -> {
-                consecutiveUnknownOrStallCount = 0
-                AutomationRuntimeController.updateStage(AutomationStage.SELECTING_CHATROOM)
-                executeLookupAction(adapter.findChatListTabAction(snapshot), nodeRegistry)
-            }
-            KakaoScreenType.UNKNOWN -> {
-                consecutiveUnknownOrStallCount++
-                if (consecutiveUnknownOrStallCount >= MAX_CONSECUTIVE_UNKNOWN_SCREENS) {
-                    haltAndPersistReason(
-                        session.activeJobId,
-                        "예상하지 못한 카카오톡 화면 구조가 계속 나타나 안전을 위해 자동 선택을 멈추었습니다. 채팅방의 '사진/동영상 모아보기'에서 직접 공유하기를 눌러 백업하실 수도 있습니다."
-                    )
-                }
-            }
+        when (phase) {
+            Phase.WAIT_GRID -> onWaitGrid(root, info)
+            Phase.ENTER_SELECT -> onEnterSelect(root, info, registry)
+            Phase.SELECTING -> onSelecting(root, info, registry)
+            Phase.DOWNLOADING -> onDownloading(root, info, registry)
         }
     }
 
-    private fun handleMainChatTab(
-        root: UiNode,
-        adapter: KakaoUiAdapter,
-        registry: Map<String, AccessibilityNodeInfo>
-    ) {
-        AutomationRuntimeController.updateStage(AutomationStage.SELECTING_CHATROOM)
-        val visited = AutomationRuntimeController.getVisitedChatRooms()
-        val nextRoom = adapter.findNextChatRoomEntry(root, visited)
-        if (nextRoom != null) {
-            consecutiveEmptyScrollCount = 0
-            AutomationRuntimeController.markChatRoomVisited(nextRoom.roomKeyHash)
-            performClickOnNode(nextRoom.node, registry)
+    // ---------------------------------------------------------------------------------------------
+
+    private fun onWaitGrid(root: UiNode, info: GridInfo) {
+        if (!info.isDrawerGrid) {
+            setStage(AutomationStage.WAITING_FOR_DRAWER_SCREEN, "카카오톡에서 '사진/동영상' 전체 화면을 열어 주세요.")
             return
         }
-
-        val scrollable = adapter.findScrollableContainer(root)
-        if (scrollable != null && consecutiveEmptyScrollCount < MAX_EMPTY_SCROLLS) {
-            consecutiveEmptyScrollCount++
-            performScrollForward(scrollable, registry)
+        if (!dumpedGridFirstSeen) {
+            dumpedGridFirstSeen = true
+            writeDump("grid_first_seen", root, info)
+        }
+        gridLostTicks = 0
+        if (info.isSelectMode) {
+            phase = Phase.SELECTING
+            setStage(AutomationStage.SELECTING_MEDIA_BATCH, "사진을 고르고 있어요.")
         } else {
-            // 모든 채팅방 탐색 완료 -> 자동화 종료 및 본 앱 복귀
-            AutomationRuntimeController.completeAutomationSession()
-            finalizeActiveJobIfIdle()
+            phase = Phase.ENTER_SELECT
+            triedToggleMethods.clear()
+            toggleTriedAtMs = 0L
+            setStage(AutomationStage.ENABLING_MULTI_SELECT, "사진 고르기 모드를 켜고 있어요.")
         }
     }
 
-    private fun handleChatRoomConversation(
-        root: UiNode,
-        adapter: KakaoUiAdapter,
-        registry: Map<String, AccessibilityNodeInfo>
-    ) {
-        AutomationRuntimeController.updateStage(AutomationStage.OPENING_CHAT_MENU)
-        executeLookupAction(adapter.findChatRoomDrawerMenuButton(root), registry)
-    }
-
-    private fun handleChatDrawerMenu(
-        root: UiNode,
-        adapter: KakaoUiAdapter,
-        registry: Map<String, AccessibilityNodeInfo>
-    ) {
-        AutomationRuntimeController.updateStage(AutomationStage.ENTERING_MEDIA_ARCHIVE)
-        val mediaEntry = adapter.findMediaArchiveEntryInDrawer(root)
-        if (mediaEntry is NodeLookupResult.NotFound) {
-            // 이 채팅방에 사진·동영상이 없는 경우 뒤로가기로 다음 채팅방 이동
-            performGlobalAction(GLOBAL_ACTION_BACK)
-        } else {
-            executeLookupAction(mediaEntry, registry)
-        }
-    }
-
-    private fun handleMediaArchiveGrid(
-        root: UiNode,
-        adapter: KakaoUiAdapter,
-        registry: Map<String, AccessibilityNodeInfo>
-    ) {
-        val currentSession = AutomationRuntimeController.state.value
-
-        // 1. 다중 선택 모드가 아직 켜지지 않았으면 활성화
-        if (!currentSession.isMultiSelectActive) {
-            val toggle = adapter.findMultiSelectToggleButton(root)
-            if (toggle !is NodeLookupResult.NotFound) {
-                AutomationRuntimeController.updateStage(AutomationStage.ENABLING_MULTI_SELECT)
-                AutomationRuntimeController.markMultiSelectActivated(true)
-                executeLookupAction(toggle, registry)
+    private suspend fun onEnterSelect(root: UiNode, info: GridInfo, registry: Map<String, AccessibilityNodeInfo>) {
+        val now = System.currentTimeMillis()
+        if (info.isDrawerGrid) {
+            val headerChanged = headerSignatureBeforeToggle != null && headerSignature(root, info) != headerSignatureBeforeToggle
+            if (info.isSelectMode || (toggleTriedAtMs > 0 && now - toggleTriedAtMs >= TOGGLE_SETTLE_MS && headerChanged)) {
+                selectModeAssumed = !info.isSelectMode
+                toggleTriedAtMs.takeIf { it > 0 }?.let { lastToggleMethod?.let { m -> workedToggleMethod = m } }
+                if (!dumpedSelectModeFirstSeen) {
+                    dumpedSelectModeFirstSeen = true
+                    writeDump("select_mode_first_seen", root, info)
+                }
+                toggleTriedAtMs = 0L
+                headerSignatureBeforeToggle = null
+                phase = Phase.SELECTING
+                setStage(AutomationStage.SELECTING_MEDIA_BATCH, "사진을 고르고 있어요.")
                 return
             }
-            AutomationRuntimeController.markMultiSelectActivated(true)
-        }
-
-        // 2. 배치 최대 개수에 도달했으면 공유 버튼 클릭
-        if (currentSession.selectedInCurrentBatch >= currentSession.maxBatchSize) {
-            triggerShareCurrentSelection(root, adapter, registry)
-            return
-        }
-
-        // 3. 화면 내 미선택 미디어 항목 선택
-        val selectableItems = adapter.findSelectableMediaGridItems(root).filter { item ->
-            val fp = "${item.boundsLeft}_${item.boundsTop}_${item.boundsRight}_${item.boundsBottom}"
-            !AutomationRuntimeController.hasAlreadyClickedMediaInCurrentView(fp)
-        }
-
-        if (selectableItems.isNotEmpty()) {
-            consecutiveEmptyScrollCount = 0
-            AutomationRuntimeController.updateStage(AutomationStage.SELECTING_MEDIA_BATCH)
-            val nextItem = selectableItems.first()
-            val fp = "${nextItem.boundsLeft}_${nextItem.boundsTop}_${nextItem.boundsRight}_${nextItem.boundsBottom}"
-            val newCount = AutomationRuntimeController.recordMediaSelected(fp)
-            performClickOnNode(nextItem, registry)
-
-            if (newCount >= currentSession.maxBatchSize) {
-                // 다음 이벤트에서 즉시 공유 실행
-                AutomationRuntimeController.updateStage(AutomationStage.SHARING_SELECTED_BATCH)
+        } else {
+            if (toggleTriedAtMs > 0) {
+                // 누른 버튼이 다른 화면을 열었다 → 뒤로 가서 다음 방법
+                performGlobalAction(GLOBAL_ACTION_BACK)
+                toggleTriedAtMs = 0L
+                headerSignatureBeforeToggle = null
             }
             return
         }
+        if (toggleTriedAtMs > 0 && now - toggleTriedAtMs < TOGGLE_SETTLE_MS) return
+        toggleTriedAtMs = 0L
 
-        // 4. 현재 화면에서 더 선택할 항목이 없으면 스크롤하여 다음 미디어 탐색
-        val scrollable = adapter.findScrollableContainer(root)
-        if (scrollable != null && consecutiveEmptyScrollCount < MAX_EMPTY_SCROLLS) {
-            consecutiveEmptyScrollCount++
-            AutomationRuntimeController.updateStage(AutomationStage.SCROLLING_FOR_MORE)
-            AutomationRuntimeController.clearViewFingerprintsAfterScroll()
-            val scrolled = performScrollForward(scrollable, registry)
-            if (scrolled) return
-        }
-
-        // 5. 스크롤 끝에 도달했을 때 선택된 항목이 남아있으면 공유, 없으면 채팅방 목록으로 복귀
-        if (currentSession.selectedInCurrentBatch > 0) {
-            triggerShareCurrentSelection(root, adapter, registry)
-        } else {
-            consecutiveEmptyScrollCount = 0
-            AutomationRuntimeController.markMultiSelectActivated(false)
-            performGlobalAction(GLOBAL_ACTION_BACK)
-        }
-    }
-
-    private fun triggerShareCurrentSelection(
-        root: UiNode,
-        adapter: KakaoUiAdapter,
-        registry: Map<String, AccessibilityNodeInfo>
-    ) {
-        AutomationRuntimeController.updateStage(AutomationStage.SHARING_SELECTED_BATCH)
-        val shareLookup = adapter.findShareButtonInMediaArchive(root)
-        if (shareLookup is NodeLookupResult.NotFound) {
-            val session = AutomationRuntimeController.state.value
-            haltAndPersistReason(
-                session.activeJobId,
-                "카카오톡 모아보기 화면에서 '공유' 버튼을 안전하게 찾을 수 없어 자동 조작을 멈추었습니다. 화면 왼쪽 아래 공유 버튼을 눌러 '${getString(R.string.share_target_label)}'을 선택해 주세요."
+        val candidate = pickToggleCandidate(info.toggleCandidates)
+        if (candidate == null) {
+            halt(
+                "no_select_toggle",
+                "사진 고르기(체크) 버튼을 찾지 못해 멈췄어요. 카카오톡 화면 위쪽의 체크 버튼을 직접 한 번 누른 다음 '이어서 하기'를 눌러 주세요.",
+                root, info
             )
             return
         }
-        executeLookupAction(shareLookup, registry)
+        triedToggleMethods.add(candidate.method)
+        lastToggleMethod = candidate.method
+        headerSignatureBeforeToggle = headerSignature(root, info)
+        val ok = if (candidate.node != null) {
+            clickNode(candidate.node, registry)
+        } else {
+            if (isDangerousPoint(root, candidate.x, candidate.y) || info.cells.any { it.bounds.contains(candidate.x, candidate.y) }) false
+            else tap(candidate.x, candidate.y)
+        }
+        toggleTriedAtMs = if (ok) now else 0L
     }
 
-    private fun handleSystemShareChooser(
-        root: UiNode,
-        adapter: KakaoUiAdapter,
-        registry: Map<String, AccessibilityNodeInfo>
-    ) {
-        AutomationRuntimeController.updateStage(AutomationStage.SELECTING_SHARE_TARGET)
-        val labels = listOf(
-            getString(R.string.share_target_label),
-            getString(R.string.app_name),
-            "카카오톡 사진 백업"
-        )
-        val targetAppNode = adapter.findOurAppInSystemShareSheet(root, labels)
-        if (targetAppNode != null) {
-            moreMenuClickCount = 0
-            AutomationRuntimeController.onBatchSharedToOurApp()
-            performClickOnNode(targetAppNode, registry)
+    private var lastToggleMethod: ToggleMethod? = null
+
+    private fun pickToggleCandidate(candidates: List<ToggleCandidate>): ToggleCandidate? {
+        workedToggleMethod?.let { m ->
+            if (m !in triedToggleMethods) candidates.firstOrNull { it.method == m }?.let { return it }
+        }
+        return candidates.firstOrNull { it.method !in triedToggleMethods }
+    }
+
+    private suspend fun onSelecting(root: UiNode, info: GridInfo, registry: Map<String, AccessibilityNodeInfo>) {
+        if (!info.isDrawerGrid) {
+            gridLostTicks++
+            if (lastActionWasCellTap && gridLostTicks >= 2) {
+                // 칸을 눌렀더니 사진 보기 화면이 열린 경우 (선택 모드가 아니었음)
+                performGlobalAction(GLOBAL_ACTION_BACK)
+                halt("selection_not_detected", "사진을 눌렀더니 사진 보기 화면이 열려서 멈췄어요. 체크 버튼을 직접 눌러 사진 고르기 모드를 켠 뒤 '이어서 하기'를 눌러 주세요.", root, info)
+            } else if (gridLostTicks >= LEFT_KAKAO_TICKS) {
+                halt("left_kakao", "'사진/동영상' 화면을 1분 넘게 벗어나서 멈췄어요. 그 화면으로 돌아간 뒤 '이어서 하기'를 눌러 주세요.", root, info)
+            }
+            return
+        }
+        gridLostTicks = 0
+        lastActionWasCellTap = false
+
+        // ---- 1. 직전 스크롤 결과 확인 ----
+        pendingScroll?.let { ps ->
+            pendingScroll = null
+            if (!checkScrollResult(ps, root, info, registry)) return
+        }
+
+        // ---- 2. 직전 탭 결과 확인 ----
+        pendingVerify?.let { pv ->
+            pendingVerify = null
+            if (!verifyTaps(pv, root, info)) return
+        }
+
+        val s = AutomationRuntimeController.state.value
+        val limit = s.maxBatchSize
+        batchCount = info.selectedCountText ?: maxOf(batchCount, info.selectedCells.size)
+        val batch = batchCount
+        if (batch != s.drawerBatchSelected) AutomationRuntimeController.updateDrawer { it.copy(drawerBatchSelected = batch) }
+
+        if (forceDownloadNext || batch >= limit) {
+            forceDownloadNext = false
+            startDownload(root, info, registry, final = false)
             return
         }
 
-        // 공유 시트에 우리 앱이 바로 안 보이면 '더보기'를 눌러 전체 앱 목록을 펼침
-        val moreNode = root.flatten().firstOrNull { n ->
-            n.isVisibleToUser && !AutomationSafetyDetector.isDestructiveNode(n) &&
-                listOf(n.text, n.contentDescription).any { s ->
-                    val v = s?.trim().orEmpty()
-                    v == "더보기" || v == "더 보기" || v.equals("More", ignoreCase = true) ||
-                        v == "앱 더보기" || v == "다른 앱"
+        // ---- 3. 다음에 누를 칸 ----
+        val anchorAbs = anchor?.let { a -> info.gridBounds?.let { g -> IntRect(a.left, a.top + g.top, a.right, a.bottom + g.top) } }
+        val next = DrawerGridAnalyzer.nextCellsToSelect(info, anchorAbs, anchorTolerancePx())
+        if (anchor != null && !next.startFound) {
+            halt(
+                "list_moved_after_download",
+                "저장 뒤에 목록 위치가 바뀌어서 같은 사진을 두 번 저장하지 않도록 멈췄어요. 아직 저장 안 된 사진이 화면 맨 위에 오도록 올린 뒤 '이어서 하기'를 눌러 주세요.",
+                root, info
+            )
+            return
+        }
+        if (next.cells.isNotEmpty()) {
+            val remaining = limit - batch
+            var toTap: List<GridCell> = if (!firstTapVerified) next.cells.take(1) else next.cells.take(remaining)
+            // 이번 탭으로 한도가 딱 차는데 그 칸 뒤에 누를 칸이 화면에 없으면 한 칸 남기고 저장 →
+            // 저장 뒤 다음 시작 칸이 항상 같은 화면에 보이게 한다
+            if (firstTapVerified && toTap.size == remaining && toTap.size == next.cells.size && remaining > 0) {
+                toTap = toTap.dropLast(1)
+                if (toTap.isEmpty()) {
+                    if (batch > 0) {
+                        startDownload(root, info, registry, final = false)
+                        return
+                    }
+                    toTap = next.cells.take(1)
+                } else {
+                    forceDownloadNext = true
                 }
-        }
-        if (moreNode != null && moreMenuClickCount < 2) {
-            moreMenuClickCount++
-            performClickOnNode(moreNode, registry)
+            }
+            // 순서를 지키기 위해 안전하지 않은 칸을 만나면 거기서 끊는다
+            toTap = toTap.takeWhile { c -> c.tapPoint?.let { (x, y) -> info.isSafeTapPoint(x, y) && !isDangerousPoint(root, x, y) } == true }
+            if (toTap.isEmpty()) {
+                halt("cell_not_safe", "누를 사진 위에 다른 버튼이 겹쳐 있어서 멈췄어요. 화면을 조금 올린 뒤 '이어서 하기'를 눌러 주세요.", root, info)
+                return
+            }
+            val tapped = tapCells(toTap)
+            if (tapped.isEmpty()) return
+            lastActionWasCellTap = true
+            anchor = null
+            pendingVerify = PendingVerify(tapped.map { it.bounds }, info.selectedCountText, info.selectedCells.size)
+            setStage(AutomationStage.SELECTING_MEDIA_BATCH, "사진을 고르고 있어요. 이번 묶음 ${batch + toTap.size}개")
             return
         }
 
-        // 공유 시트에서 우리 앱 아이콘이 아래쪽에 있을 경우 1~2회 스크롤
-        val scrollable = adapter.findScrollableContainer(root)
-        if (scrollable != null && consecutiveEmptyScrollCount < 2) {
-            consecutiveEmptyScrollCount++
-            performScrollForward(scrollable, registry)
+        // ---- 4. 화면에 더 누를 칸이 없으면 스크롤 ----
+        if (anchor != null) {
+            if (next.blockedByUntappable) {
+                halt("next_cell_hidden", "다음에 고를 사진이 버튼에 가려져 있어 멈췄어요. 아직 저장 안 된 사진이 화면 맨 위에 오도록 올린 뒤 '이어서 하기'를 눌러 주세요.", root, info)
+            } else {
+                // 기준 칸 뒤에 아무 칸도 없음 = 목록 끝
+                finishSession(root, info, "목록 끝까지 저장했어요.")
+            }
+            return
+        }
+        val requestedSoFar = AutomationRuntimeController.state.value.drawerRequestedCount
+        val hadSelectedVisible = info.selectedCells.isNotEmpty()
+        if (!hadSelectedVisible && (batch > 0 || requestedSoFar > 0) && info.anyCellStateReadable) {
+            halt("lost_position", "어디까지 골랐는지 화면에서 확인하지 못해 멈췄어요. 아직 저장 안 된 사진이 화면 맨 위에 오도록 올린 뒤 '이어서 하기'를 눌러 주세요.", root, info)
+            return
+        }
+        setStage(AutomationStage.SCROLLING_FOR_MORE, "다음 사진을 찾고 있어요. 이번 묶음 ${batch}개")
+        val used = scrollForward(info, registry)
+        if (used == null) {
+            onNoMovement(root, info, registry, batch)
+            return
+        }
+        pendingScroll = PendingScroll(info.fingerprint(), info.selectedCountText, hadSelectedVisible, usedGesture = used)
+    }
+
+    /** @return true면 이어서 진행, false면 이번 차례는 여기서 끝 */
+    private suspend fun checkScrollResult(ps: PendingScroll, root: UiNode, info: GridInfo, registry: Map<String, AccessibilityNodeInfo>): Boolean {
+        if (info.fingerprint() == ps.fingerprint) {
+            val batch = info.selectedCountText ?: info.selectedCells.size
+            onNoMovement(root, info, registry, batch)
+            return false
+        }
+        noChangeScrolls = 0
+        if (ps.prevCountText != null && info.selectedCountText != null && ps.prevCountText != info.selectedCountText) {
+            halt("selection_changed_by_scroll", "화면을 넘기는 동안 선택 개수가 바뀌어서 멈췄어요.", root, info)
+            return false
+        }
+        if (ps.hadSelectedVisible && info.selectedCells.isEmpty() && info.anyCellStateReadable) {
+            if (!ps.usedGesture && !backwardRecovery) {
+                // 한 번에 너무 많이 넘어감 → 되돌리고 이후로는 짧게 끌어서 넘긴다
+                backwardRecovery = true
+                useGestureScroll = true
+                info.scrollContainer?.let { sc -> registry[sc.nodeKey]?.performAction(AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD) }
+                return false
+            }
+            halt("scroll_overshoot", "화면이 너무 많이 넘어가서 사진을 건너뛸 수 있어 멈췄어요. 아직 저장 안 된 사진이 화면 맨 위에 오도록 올린 뒤 '이어서 하기'를 눌러 주세요.", root, info)
+            return false
+        }
+        backwardRecovery = false
+        return true
+    }
+
+    private suspend fun onNoMovement(root: UiNode, info: GridInfo, registry: Map<String, AccessibilityNodeInfo>, batch: Int) {
+        noChangeScrolls++
+        if (noChangeScrolls < NO_CHANGE_SCROLLS_FOR_END) return
+        noChangeScrolls = 0
+        if (batch > 0) startDownload(root, info, registry, final = true)
+        else finishSession(root, info, "목록 끝까지 저장했어요.")
+    }
+
+    /** @return true면 이어서 진행 */
+    private suspend fun verifyTaps(pv: PendingVerify, root: UiNode, info: GridInfo): Boolean {
+        val tapped = pv.bounds.map { b -> info.cells.firstOrNull { it.bounds == b } }
+        val states = tapped.map { it?.selection ?: CellSelection.UNKNOWN }
+        val cur = info.selectedCountText
+        if (pv.prevCountText != null && cur != null && cur < pv.prevCountText) {
+            halt("selection_decreased", "선택 개수가 오히려 줄어서 멈췄어요.", root, info)
+            return false
+        }
+        if (states.all { it == CellSelection.UNKNOWN }) {
+            val countGrew = (pv.prevCountText != null && cur != null && cur > pv.prevCountText) ||
+                (pv.prevCountText == null && cur != null && cur > 0)
+            if (countGrew) {
+                halt("cell_state_unreadable", "선택 개수는 늘었지만 어느 사진이 선택됐는지 화면에서 읽을 수 없어 멈췄어요.", root, info)
+            } else {
+                halt("selection_not_detected", "사진을 눌렀지만 선택됐는지 확인하지 못해 멈췄어요.", root, info)
+            }
+            return false
+        }
+        val confirmed = states.count { it == CellSelection.SELECTED }
+        if (cur == null) batchCount += confirmed
+        val notSelectedCells = tapped.filterIndexed { i, c -> c != null && states[i] == CellSelection.UNSELECTED }.filterNotNull()
+        if (notSelectedCells.isNotEmpty()) {
+            if (confirmed == 0 && !firstTapVerified || verifyRetries >= 1) {
+                halt("selection_not_detected", "사진을 눌렀지만 선택 표시가 생기지 않아 멈췄어요.", root, info)
+                return false
+            }
+            // 중간에 안 눌린 칸만 바로 다시 누른다 (뒤 칸이 이미 선택돼 있어 '마지막 선택 다음'으로는 다시 오지 않음)
+            verifyRetries++
+            firstTapVerified = true
+            val retried = tapCells(notSelectedCells)
+            pendingVerify = PendingVerify(retried.map { it.bounds }, cur, info.selectedCells.size)
+            lastActionWasCellTap = true
+            return false
+        }
+        verifyRetries = 0
+        if (!firstTapVerified) {
+            firstTapVerified = true
+            selectModeAssumed = false
+        }
+        return true
+    }
+
+    private suspend fun tapCells(cells: List<GridCell>): List<GridCell> {
+        val done = ArrayList<GridCell>()
+        for ((i, c) in cells.withIndex()) {
+            val st = AutomationRuntimeController.state.value
+            if (!st.isUserArmed || st.isPaused) break
+            val (x, y) = c.tapPoint ?: break
+            if (!tap(x, y)) break
+            done.add(c)
+            lastTappedBounds = c.bounds
+            if (i < cells.lastIndex) delay(TAP_INTERVAL_MS)
+        }
+        return done
+    }
+
+    // ---------------------------------------------------------------------------------------------
+    // 저장
+    // ---------------------------------------------------------------------------------------------
+
+    private suspend fun startDownload(root: UiNode, info: GridInfo, registry: Map<String, AccessibilityNodeInfo>, final: Boolean) {
+        val btn = info.downloadButton
+        if (btn == null) {
+            halt("no_download_button", "카카오톡의 저장(다운로드) 버튼을 찾지 못해 멈췄어요. 선택된 사진은 그대로 있으니 아래쪽 저장 버튼을 직접 눌러 주셔도 됩니다.", root, info)
+            return
+        }
+        val count = info.selectedCountText ?: maxOf(info.selectedCells.size, batchCount)
+        if (count <= 0) {
+            if (final) finishSession(root, info, "목록 끝까지 저장했어요.")
+            return
+        }
+        val last = info.selectedCells.lastOrNull()?.bounds ?: lastTappedBounds
+        val gridTop = info.gridBounds?.top ?: 0
+        anchor = last?.let { IntRect(it.left, it.top - gridTop, it.right, it.bottom - gridTop) }
+        downloadBatchCount = count
+        downloadIsFinal = final
+        downloadStartedAt = System.currentTimeMillis()
+        downloadSawProgress = false
+        downloadStableTicks = 0
+        downloadConfirmClicks = 0
+        lastSavedToastAt = 0L
+        if (!clickNode(btn, registry)) {
+            halt("no_download_button", "저장 버튼을 누르지 못해 멈췄어요.", root, info)
+            return
+        }
+        phase = Phase.DOWNLOADING
+        setStage(AutomationStage.DOWNLOADING_BATCH, "카카오톡이 사진 ${count}개를 휴대폰에 저장하고 있어요.")
+    }
+
+    private suspend fun onDownloading(root: UiNode, info: GridInfo, registry: Map<String, AccessibilityNodeInfo>) {
+        val now = System.currentTimeMillis()
+        val elapsed = now - downloadStartedAt
+        if (elapsed > DOWNLOAD_TIMEOUT_MS) {
+            halt("download_timeout", "저장이 30분 넘게 끝나지 않아 멈췄어요.", root, info)
+            return
+        }
+        if (!info.isDrawerGrid) {
+            val labels = root.flatten().map { DrawerGridAnalyzer.labelOf(it) }
+            val progressVisible = root.flatten().any { it.className.contains("ProgressBar") } ||
+                labels.any { l -> l.contains("저장 중") || l.contains("다운로드 중") || l.contains("%") }
+            if (progressVisible) {
+                downloadSawProgress = true
+                downloadStableTicks = 0
+                return
+            }
+            // "N개를 저장할까요?" 같은 확인 창: 저장/확인 버튼만 누른다 (데이터 요금 경고는 누르지 않음)
+            val aboutSaving = labels.any { it.contains("저장") || it.contains("다운로드") }
+            val dataWarning = labels.any { l -> DATA_WARNING_WORDS.any { l.contains(it) } }
+            if (aboutSaving && !dataWarning && downloadConfirmClicks < 2) {
+                val confirm = root.flatten().firstOrNull { n ->
+                    n.isVisibleToUser && !AutomationSafetyDetector.isDestructiveNode(n) &&
+                        (n.isClickable || n.className.contains("Button")) &&
+                        DrawerGridAnalyzer.labelOf(n) in CONFIRM_LABELS
+                }
+                if (confirm != null) {
+                    downloadConfirmClicks++
+                    clickNode(confirm, registry)
+                    return
+                }
+            }
+            if (elapsed > DOWNLOAD_CONFIRM_MS && !downloadSawProgress) {
+                halt("download_not_confirmed", "저장 버튼을 눌렀지만 저장이 시작됐는지 확인하지 못해 멈췄어요.", root, info)
+            }
+            return
+        }
+        if (info.hasProgressIndicator) {
+            downloadSawProgress = true
+            downloadStableTicks = 0
+            return
+        }
+        val remainingSelected = info.selectedCountText ?: info.selectedCells.size
+        val cleared = remainingSelected == 0 || !info.isSelectMode
+        val toastSeen = lastSavedToastAt >= downloadStartedAt
+        if (!(cleared || downloadSawProgress || toastSeen)) {
+            if (elapsed > DOWNLOAD_CONFIRM_MS) {
+                halt("download_not_confirmed", "저장 버튼을 눌렀지만 1분 동안 아무 변화가 없어 멈췄어요.", root, info)
+            }
+            return
+        }
+        downloadStableTicks++
+        // 선택이 풀렸으면 금방 끝난 것으로 보고, 진행 표시·토스트만 있고 선택이 남아 있으면 15초 더 기다린다
+        val neededTicks = if (cleared) DOWNLOAD_STABLE_TICKS else DOWNLOAD_STABLE_TICKS_NOT_CLEARED
+        if (downloadStableTicks < neededTicks || elapsed < DOWNLOAD_MIN_MS) return
+
+        // ---- 묶음 저장 끝 ----
+        AutomationRuntimeController.updateDrawer {
+            it.copy(
+                drawerRequestedCount = it.drawerRequestedCount + downloadBatchCount,
+                drawerBatchesDone = it.drawerBatchesDone + 1,
+                drawerBatchSelected = 0
+            )
+        }
+        batchCount = 0
+        persist()
+        updateNotification()
+        moveNewFiles(waitMs = 0L)
+
+        if (!cleared) {
+            halt("selection_kept_after_download", "저장은 됐지만 카카오톡이 선택을 풀지 않아 멈췄어요. 선택을 직접 해제한 뒤 '이어서 하기'를 눌러 주세요.", root, info)
+            return
+        }
+        val st = AutomationRuntimeController.state.value
+        val total = st.drawerTotalCount
+        if (downloadIsFinal || (total != null && st.drawerRequestedCount >= total)) {
+            finishSession(root, info, "전부 저장했어요.")
+            return
+        }
+        firstTapVerified = false // 묶음마다 첫 탭을 다시 확인
+        if (info.isSelectMode) {
+            phase = Phase.SELECTING
+            setStage(AutomationStage.SELECTING_MEDIA_BATCH, "다음 묶음을 고르고 있어요.")
+        } else {
+            phase = Phase.ENTER_SELECT
+            triedToggleMethods.clear()
+            toggleTriedAtMs = 0L
+            setStage(AutomationStage.ENABLING_MULTI_SELECT, "다음 묶음을 위해 사진 고르기 모드를 켜고 있어요.")
         }
     }
 
-    private fun executeLookupAction(
-        lookup: NodeLookupResult,
-        registry: Map<String, AccessibilityNodeInfo>
-    ) {
-        when (lookup) {
-            is NodeLookupResult.FoundNode -> performClickOnNode(lookup.node, registry)
-            is NodeLookupResult.FallbackRelativeGesture -> dispatchRelativeTap(lookup.relativePoint)
-            NodeLookupResult.NotFound -> Unit
+    // ---------------------------------------------------------------------------------------------
+    // 끝내기 / 멈추기
+    // ---------------------------------------------------------------------------------------------
+
+    private suspend fun finishSession(root: UiNode?, info: GridInfo?, message: String) {
+        setStage(AutomationStage.MOVING_FILES, "저장된 사진을 백업 폴더로 옮기고 있어요.")
+        moveNewFiles(waitMs = FINAL_MOVE_WAIT_MS)
+        moveNewFiles(waitMs = FINAL_MOVE_WAIT_MS) // 늦게 끝난 파일까지 한 번 더
+        AutomationRuntimeController.completeDrawerSession(message)
+        persist()
+        updateNotification()
+        bringAppToFront()
+    }
+
+    private fun halt(tag: String, message: String, root: UiNode?, info: GridInfo?) {
+        val path = writeDump(tag, root, info)
+        AutomationRuntimeController.stopDrawerBySafety(tag, message, path)
+        persist()
+        updateNotification()
+        // 앞선 묶음에서 저장된 파일은 지금 옮겨 둔다
+        serviceScope.launch { moveNewFiles(waitMs = 0L) }
+        bringAppToFront()
+    }
+
+    private suspend fun moveNewFiles(waitMs: Long) {
+        if (waitMs > 0) delay(waitMs)
+        val st = AutomationRuntimeController.state.value
+        if (st.drawerSessionStartMs <= 0L) return
+        val folder = store.folderName
+        val result = withContext(Dispatchers.IO) { runCatching { mover.moveNewFiles(st.drawerSessionStartMs, folder) }.getOrNull() } ?: return
+        AutomationRuntimeController.updateDrawer {
+            it.copy(
+                drawerMovedCount = it.drawerMovedCount + result.moved,
+                drawerMoveFailedCount = it.drawerMoveFailedCount + result.failed,
+                drawerMoveSkippedNoPermission = result.skippedNoPermission
+            )
+        }
+        persist()
+    }
+
+    private fun persist() = runCatching { store.save(AutomationRuntimeController.state.value) }
+
+    private fun setStage(stage: AutomationStage, status: String) {
+        val s = AutomationRuntimeController.state.value
+        if (s.stage == stage && s.drawerStatusText == status) return
+        AutomationRuntimeController.updateDrawer { it.copy(stage = stage, drawerStatusText = status) }
+        if (stage == AutomationStage.DOWNLOADING_BATCH || stage == AutomationStage.WAITING_FOR_DRAWER_SCREEN) updateNotification()
+    }
+
+    private fun bringAppToFront() {
+        runCatching {
+            startActivity(Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP))
         }
     }
 
-    private fun performClickOnNode(
-        node: UiNode,
-        registry: Map<String, AccessibilityNodeInfo>
-    ): Boolean {
+    private fun writeDump(tag: String, root: UiNode?, info: GridInfo?): String? {
+        val s = AutomationRuntimeController.state.value
+        val dm = resources.displayMetrics
+        val kakaoVersion = runCatching { packageManager.getPackageInfo(KAKAO_PACKAGE, 0).versionName }.getOrNull()
+        val header = listOf(
+            "tag=$tag",
+            "time=${java.util.Date()}",
+            "device=${Build.MANUFACTURER} ${Build.MODEL} sdk=${Build.VERSION.SDK_INT}",
+            "screen=${dm.widthPixels}x${dm.heightPixels} density=${dm.density}",
+            "kakao=$kakaoVersion",
+            "phase=$phase stage=${s.stage} limit=${s.maxBatchSize} batch=${s.drawerBatchSelected} requested=${s.drawerRequestedCount} total=${s.drawerTotalCount}",
+            "firstTapVerified=$firstTapVerified selectModeAssumed=$selectModeAssumed toggleTried=$triedToggleMethods worked=$workedToggleMethod gesture=$useGestureScroll anchor=$anchor",
+            "analyzer: ${info?.summary() ?: "(없음)"}",
+            "cells: " + (info?.cells?.joinToString(" ") { "${it.row}.${it.column}:${it.selection.name.take(1)}:${"%.2f".format(it.visibleFraction)}:${it.bounds}" } ?: "")
+        )
+        return DiagnosticDumpWriter.write(applicationContext, tag, UiDumpFormatter.format(root, header))
+    }
+
+    // ---------------------------------------------------------------------------------------------
+    // 조작
+    // ---------------------------------------------------------------------------------------------
+
+    private fun headerSignature(root: UiNode, info: GridInfo): String {
+        val cellKeys = HashSet<String>()
+        info.cells.forEach { c -> c.node.flatten().forEach { cellKeys.add(it.nodeKey) } }
+        return root.flatten()
+            .filter { it.nodeKey !in cellKeys && it.isVisibleToUser }
+            .joinToString("|") { "${DrawerGridAnalyzer.labelOf(it).take(16)}:${it.isClickable}:${it.boundsLeft / 8}:${it.boundsTop / 8}" }
+            .hashCode().toString()
+    }
+
+    private fun isDangerousPoint(root: UiNode, x: Float, y: Float): Boolean =
+        root.flatten().any { n ->
+            n.isVisibleToUser && (n.isClickable || n.className.contains("Button")) &&
+                IntRect.of(n).contains(x, y) && AutomationSafetyDetector.isDestructiveNode(n)
+        }
+
+    private fun anchorTolerancePx(): Int = maxOf(10, (4 * resources.displayMetrics.density).toInt())
+
+    private fun clickNode(node: UiNode, registry: Map<String, AccessibilityNodeInfo>): Boolean {
         if (AutomationSafetyDetector.isDestructiveNode(node)) {
             SafeLog.w("A11y", "Blocked destructive node click")
             return false
         }
-        val realNode = registry[node.nodeKey]
-        if (realNode != null && realNode.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
-            return true
-        }
-        // 노드 직접 클릭이 실패할 경우 해당 노드의 화면상 중심 좌표에 제스처 탭 수행
-        if (node.width > 0 && node.height > 0) {
-            return dispatchTapCoordinates(node.centerX, node.centerY)
-        }
+        val real = registry[node.nodeKey]
+        if (real != null && real.performAction(AccessibilityNodeInfo.ACTION_CLICK)) return true
         return false
     }
 
-    private fun performScrollForward(
-        scrollable: UiNode,
-        registry: Map<String, AccessibilityNodeInfo>
-    ): Boolean {
-        val realNode = registry[scrollable.nodeKey]
-        if (realNode != null && realNode.performAction(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD)) {
-            return true
-        }
-        // 상대 좌표 기반 위로 스와이프 폴백
-        val dm = resources.displayMetrics
-        val centerX = dm.widthPixels * 0.5f
-        val startY = dm.heightPixels * 0.75f
-        val endY = dm.heightPixels * 0.28f
-        val path = Path().apply {
-            moveTo(centerX, startY)
-            lineTo(centerX, endY)
-        }
-        val gesture = GestureDescription.Builder()
-            .addStroke(GestureDescription.StrokeDescription(path, 0L, 320L))
-            .build()
-        return dispatchGesture(gesture, null, null)
-    }
-
-    private fun dispatchRelativeTap(point: RelativePoint): Boolean {
-        val dm = resources.displayMetrics
-        val (x, y) = point.toScreenPoint(dm.widthPixels, dm.heightPixels)
-        return dispatchTapCoordinates(x, y)
-    }
-
-    private fun dispatchTapCoordinates(x: Float, y: Float): Boolean {
+    private suspend fun tap(x: Float, y: Float): Boolean {
         val path = Path().apply { moveTo(x, y) }
         val gesture = GestureDescription.Builder()
-            .addStroke(GestureDescription.StrokeDescription(path, 0L, 80L))
+            .addStroke(GestureDescription.StrokeDescription(path, 0L, TAP_DURATION_MS))
             .build()
-        return dispatchGesture(gesture, null, null)
+        return dispatchAndAwait(gesture)
     }
 
-    private fun resolveCurrentKakaoAdapter(): KakaoUiAdapter {
-        val versionName = runCatching {
-            packageManager.getPackageInfo("com.kakao.talk", 0).versionName
-        }.getOrNull()
-        return KakaoUiAdapterRegistry.resolveAdapter(versionName)
-    }
-
-    private fun haltAndPersistReason(jobId: String?, message: String) {
-        AutomationRuntimeController.stopBySafetyGuard(message)
-        if (!jobId.isNullOrBlank()) {
-            val app = applicationContext as? KakaoMediaBackupApp ?: return
-            serviceScope.launch {
-                app.container.backupRepository.pauseJob(jobId, message)
+    /** @return 사용한 방식(true=끌기, false=접근성 스크롤), 넘길 수 없으면 null */
+    private suspend fun scrollForward(info: GridInfo, registry: Map<String, AccessibilityNodeInfo>): Boolean? {
+        if (!useGestureScroll) {
+            val real = info.scrollContainer?.let { registry[it.nodeKey] }
+            if (real != null) {
+                return if (real.performAction(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD)) false else null
             }
         }
-    }
-
-    private fun persistDetectedLimit(limit: Int) {
-        val app = applicationContext as? KakaoMediaBackupApp ?: return
-        serviceScope.launch {
-            app.container.settingsRepository.updateDetectedMaxShareBatchSize(limit)
+        // 짧게 끌기: 터치 금지 영역을 피한 그리드 안쪽에서 보이는 높이의 절반만큼
+        val grid = info.gridBounds ?: return null
+        val safeBottom = info.noTouchZones.filter { it.width > grid.width * 0.5f && it.top > grid.centerY }.minOfOrNull { it.top } ?: grid.bottom
+        val usable = (safeBottom - grid.top).coerceAtLeast(1)
+        val startY = grid.top + usable * 0.80f
+        val endY = startY - usable * 0.50f
+        val x = grid.left + grid.width * 0.5f
+        if (!info.isSafeTapPoint(x, startY)) return null
+        val path = Path().apply {
+            moveTo(x, startY)
+            lineTo(x, endY)
         }
+        val gesture = GestureDescription.Builder()
+            .addStroke(GestureDescription.StrokeDescription(path, 0L, SWIPE_DURATION_MS))
+            .build()
+        return if (dispatchAndAwait(gesture)) true else null
     }
 
-    private fun finalizeActiveJobIfIdle() {
-        val jobId = AutomationRuntimeController.state.value.activeJobId ?: return
-        val app = applicationContext as? KakaoMediaBackupApp ?: return
-        serviceScope.launch {
-            val settings = app.container.settingsRepository.getCurrentSettings()
-            val job = app.container.backupRepository.getJobById(jobId) ?: return@launch
-            com.kakaomediabackup.worker.BackupUploadWorker.enqueue(
-                context = applicationContext,
-                jobId = jobId,
-                mode = job.mode,
-                wifiOnly = settings.wifiOnlyUpload
+    private suspend fun dispatchAndAwait(gesture: GestureDescription): Boolean = suspendCancellableCoroutine { cont ->
+        val ok = dispatchGesture(gesture, object : GestureResultCallback() {
+            override fun onCompleted(gestureDescription: GestureDescription?) {
+                if (cont.isActive) cont.resume(true)
+            }
+
+            override fun onCancelled(gestureDescription: GestureDescription?) {
+                if (cont.isActive) cont.resume(false)
+            }
+        }, null)
+        if (!ok && cont.isActive) cont.resume(false)
+    }
+
+    private fun updateNotification() {
+        runCatching {
+            BackupUploadWorker.ensureNotificationChannel(applicationContext)
+            val nm = getSystemService(NotificationManager::class.java) ?: return
+            val s = AutomationRuntimeController.state.value
+            val open = PendingIntent.getActivity(
+                this, 0, Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),
+                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
             )
+            val totalText = s.drawerTotalCount?.let { " / 전체 ${it}개" } ?: ""
+            val title = when (s.stage) {
+                AutomationStage.COMPLETED -> "카톡 사진 저장을 마쳤어요"
+                AutomationStage.STOPPED_BY_SAFETY -> "카톡 사진 저장이 멈췄어요"
+                else -> "카톡 사진을 저장하고 있어요"
+            }
+            val n = NotificationCompat.Builder(this, BackupUploadWorker.CHANNEL_ID)
+                .setSmallIcon(R.drawable.ic_cloud_backup)
+                .setContentTitle(title)
+                .setContentText("저장 요청 ${s.drawerRequestedCount}개$totalText · 폴더로 옮김 ${s.drawerMovedCount}개")
+                .setOngoing(s.isUserArmed)
+                .setOnlyAlertOnce(true)
+                .setContentIntent(open)
+                .build()
+            nm.notify(DRAWER_NOTIFICATION_ID, n)
         }
     }
 
-    override fun onInterrupt() {
-        AutomationRuntimeController.pauseSession()
-    }
+    override fun onInterrupt() = Unit
 
     override fun onDestroy() {
         AutomationRuntimeController.stopImmediately()
@@ -434,8 +830,22 @@ class KakaoBackupAccessibilityService : AccessibilityService() {
     }
 
     companion object {
-        private const val MIN_ACTION_INTERVAL_MS = 650L
-        private const val MAX_CONSECUTIVE_UNKNOWN_SCREENS = 8
-        private const val MAX_EMPTY_SCROLLS = 4
+        const val KAKAO_PACKAGE = "com.kakao.talk"
+        private const val TICK_MS = 700L
+        private const val TAP_INTERVAL_MS = 140L
+        private const val TAP_DURATION_MS = 60L
+        private const val SWIPE_DURATION_MS = 450L
+        private const val TOGGLE_SETTLE_MS = 1_400L
+        private const val LEFT_KAKAO_TICKS = 86 // 약 1분
+        private const val NO_CHANGE_SCROLLS_FOR_END = 3
+        private const val DOWNLOAD_STABLE_TICKS = 4
+        private const val DOWNLOAD_STABLE_TICKS_NOT_CLEARED = 22 // 약 15초
+        private const val DOWNLOAD_MIN_MS = 3_000L
+        private const val DOWNLOAD_CONFIRM_MS = 60_000L
+        private const val DOWNLOAD_TIMEOUT_MS = 30 * 60_000L
+        private const val FINAL_MOVE_WAIT_MS = 4_000L
+        private const val DRAWER_NOTIFICATION_ID = 4103
+        private val CONFIRM_LABELS = setOf("저장", "확인", "다운로드", "내려받기", "계속", "저장하기")
+        private val DATA_WARNING_WORDS = listOf("데이터", "요금", "LTE", "5G", "모바일 네트워크")
     }
 }

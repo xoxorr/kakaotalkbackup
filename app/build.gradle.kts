@@ -37,8 +37,8 @@ android {
         applicationId = configuredAppId
         minSdk = 30 // Android 11+
         targetSdk = 36 // 최신 안정 버전
-        versionCode = 1
-        versionName = "1.0.0"
+        versionCode = 2
+        versionName = "1.1.0-drawer"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {

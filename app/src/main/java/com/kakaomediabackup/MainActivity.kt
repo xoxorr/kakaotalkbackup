@@ -51,6 +51,9 @@ import com.kakaomediabackup.ui.screens.BackupHistoryScreen
 import com.kakaomediabackup.ui.screens.BackupProgressScreen
 import com.kakaomediabackup.ui.screens.GuideScreen
 import com.kakaomediabackup.ui.screens.MainScreen
+import com.kakaomediabackup.ui.screens.DrawerCompleteScreen
+import com.kakaomediabackup.ui.screens.DrawerHomeScreen
+import com.kakaomediabackup.ui.screens.DrawerProgressScreen
 import com.kakaomediabackup.ui.screens.SettingsScreen
 import com.kakaomediabackup.ui.theme.BackupDesign
 import com.kakaomediabackup.ui.theme.KakaoMediaBackupTheme
@@ -114,6 +117,10 @@ class MainActivity : ComponentActivity() {
                 val isKakaoInstalled by viewModel.isKakaoInstalled.collectAsStateWithLifecycle()
                 val showA11yDisclosure by viewModel.showAccessibilityDisclosure.collectAsStateWithLifecycle()
                 val stagingBytes by viewModel.stagingBytes.collectAsStateWithLifecycle()
+                val hasAllFilesAccess by viewModel.hasAllFilesAccess.collectAsStateWithLifecycle()
+                val drawerFolderName by viewModel.drawerFolderName.collectAsStateWithLifecycle()
+                val drawerMoving by viewModel.drawerMoving.collectAsStateWithLifecycle()
+                val drawerMode = BuildConfig.ENABLE_ACCESSIBILITY_AUTOMATION
 
                 var dialogEffect by remember { mutableStateOf<UiEffect.ShowMessageDialog?>(null) }
 
@@ -132,6 +139,9 @@ class MainActivity : ComponentActivity() {
                             }
                             UiEffect.OpenGooglePhotosApp -> {
                                 openGooglePhotos()
+                            }
+                            UiEffect.OpenAllFilesAccessSettings -> {
+                                openAllFilesAccessSettings()
                             }
                             UiEffect.LaunchMultiMediaPicker -> {
                                 multiMediaPickerLauncher.launch(
@@ -236,7 +246,7 @@ class MainActivity : ComponentActivity() {
                     )
                 }
 
-                val showBottomBar = destination in listOf(
+                val showBottomBar = !drawerMode && destination in listOf(
                     AppDestination.HOME,
                     AppDestination.HISTORY,
                     AppDestination.SETTINGS
@@ -305,7 +315,20 @@ class MainActivity : ComponentActivity() {
                             .padding(innerPadding)
                     ) {
                         when (destination) {
-                            AppDestination.HOME -> MainScreen(
+                            AppDestination.HOME -> if (drawerMode) DrawerHomeScreen(
+                                isAccessibilityEnabled = isAccessibilityEnabled,
+                                hasAllFilesAccess = hasAllFilesAccess,
+                                folderName = drawerFolderName,
+                                session = automationState,
+                                onOpenAccessibility = { viewModel.requestAccessibilitySetup() },
+                                onOpenAllFilesAccess = { viewModel.requestAllFilesAccess() },
+                                onStart = { viewModel.startDrawerBackup() },
+                                onResume = { viewModel.resumeDrawerBackup() },
+                                onOpenProgress = { viewModel.navigateTo(AppDestination.DRAWER_PROGRESS) },
+                                onOpenComplete = { viewModel.navigateTo(AppDestination.DRAWER_COMPLETE) },
+                                onOpenGooglePhotos = { viewModel.requestOpenGooglePhotos() },
+                                onChangeFolderName = { viewModel.setDrawerFolderName(it) }
+                            ) else MainScreen(
                                 accountState = accountState,
                                 settings = settings,
                                 isAccessibilityEnabled = isAccessibilityEnabled,
@@ -353,6 +376,29 @@ class MainActivity : ComponentActivity() {
                                     viewModel.navigateTo(AppDestination.HOME)
                                 }
                             }
+
+                            AppDestination.DRAWER_PROGRESS -> DrawerProgressScreen(
+                                session = automationState,
+                                hasAllFilesAccess = hasAllFilesAccess,
+                                isMoving = drawerMoving,
+                                onGoKakao = { viewModel.requestLaunchKakaoTalk() },
+                                onPause = { viewModel.pauseDrawerBackup() },
+                                onResume = { viewModel.resumeDrawerBackup() },
+                                onFinish = { viewModel.finishDrawerBackup() },
+                                onOpenAllFilesAccess = { viewModel.requestAllFilesAccess() },
+                                onHome = { viewModel.navigateTo(AppDestination.HOME) }
+                            )
+
+                            AppDestination.DRAWER_COMPLETE -> DrawerCompleteScreen(
+                                session = automationState,
+                                folderName = drawerFolderName,
+                                hasAllFilesAccess = hasAllFilesAccess,
+                                isMoving = drawerMoving,
+                                onOpenGooglePhotos = { viewModel.requestOpenGooglePhotos() },
+                                onOpenAllFilesAccess = { viewModel.requestAllFilesAccess() },
+                                onMoveNow = { viewModel.moveDrawerFilesNow() },
+                                onHome = { viewModel.navigateTo(AppDestination.HOME) }
+                            )
 
                             AppDestination.HISTORY -> BackupHistoryScreen(
                                 jobs = allJobs,
@@ -438,11 +484,19 @@ class MainActivity : ComponentActivity() {
         }
         android.widget.Toast.makeText(
             this,
-            "'설치된 앱' → '카카오톡 사진 백업' → 스위치를 켜 주세요",
+            "'설치된 앱' → '사진·동영상 자동 백업 도우미' → 스위치를 켜 주세요",
             android.widget.Toast.LENGTH_LONG
         ).show()
         val ok = runCatching { startActivity(detailIntent) }.isSuccess
         if (!ok) runCatching { startActivity(listIntent) }
+    }
+
+    private fun openAllFilesAccessSettings() {
+        val appIntent = Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION, Uri.parse("package:$packageName"))
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        android.widget.Toast.makeText(this, "'모든 파일 접근 허용' 스위치를 켜 주세요", android.widget.Toast.LENGTH_LONG).show()
+        val ok = runCatching { startActivity(appIntent) }.isSuccess
+        if (!ok) runCatching { startActivity(Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }
     }
 
     private fun launchKakaoTalk() {

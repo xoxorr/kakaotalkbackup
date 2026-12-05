@@ -22,7 +22,20 @@ object AutomationRuntimeController {
         val selectedInCurrentBatch: Int = 0,
         val completedShareBatches: Int = 0,
         val isMultiSelectActive: Boolean = false,
-        val safetyHaltMessage: String? = null
+        val safetyHaltMessage: String? = null,
+        // ---- 사진/동영상 전체 화면(톡서랍) 묶음 저장 ----
+        val drawerTotalCount: Int? = null,
+        val drawerRequestedCount: Int = 0,
+        val drawerBatchSelected: Int = 0,
+        val drawerBatchesDone: Int = 0,
+        val drawerMovedCount: Int = 0,
+        val drawerMoveFailedCount: Int = 0,
+        val drawerMoveSkippedNoPermission: Boolean = false,
+        val drawerStopTag: String? = null,
+        val drawerLastDumpPath: String? = null,
+        val drawerSessionStartMs: Long = 0L,
+        val drawerStatusText: String? = null,
+        val drawerFinished: Boolean = false
     )
 
     private val _state = MutableStateFlow(AutomationSessionState())
@@ -40,11 +53,12 @@ object AutomationRuntimeController {
             isPaused = false,
             activeJobId = jobId,
             stage = AutomationStage.LAUNCHING_KAKAOTALK,
-            maxBatchSize = initialMaxBatchSize.coerceIn(5, 100),
+            maxBatchSize = initialMaxBatchSize.coerceIn(MIN_BATCH_LIMIT, MAX_BATCH_LIMIT),
             selectedInCurrentBatch = 0,
             completedShareBatches = 0,
             isMultiSelectActive = false,
-            safetyHaltMessage = null
+            safetyHaltMessage = null,
+            drawerSessionStartMs = System.currentTimeMillis()
         )
     }
 
@@ -56,7 +70,7 @@ object AutomationRuntimeController {
 
     @Synchronized
     fun updateDynamicBatchLimit(detectedLimit: Int) {
-        val safe = detectedLimit.coerceIn(5, 100)
+        val safe = detectedLimit.coerceIn(MIN_BATCH_LIMIT, MAX_BATCH_LIMIT)
         _state.value = _state.value.copy(maxBatchSize = safe)
     }
 
@@ -111,14 +125,58 @@ object AutomationRuntimeController {
         )
     }
 
+    /**
+     * 일시정지 또는 안전 정지 뒤 '이어서 계속하기'.
+     * 안전 정지 후에는 isUserArmed=false이므로, 같은 작업(activeJobId)이 남아 있으면 다시 무장한다.
+     */
     @Synchronized
     fun resumeSession() {
-        if (!_state.value.isUserArmed) return
-        _state.value = _state.value.copy(
+        val s = _state.value
+        if (!s.isUserArmed && s.activeJobId == null) return
+        if (s.drawerFinished) return
+        _state.value = s.copy(
+            isUserArmed = true,
             isPaused = false,
-            stage = AutomationStage.LAUNCHING_KAKAOTALK,
-            safetyHaltMessage = null
+            stage = AutomationStage.WAITING_FOR_DRAWER_SCREEN,
+            safetyHaltMessage = null,
+            drawerStopTag = null,
+            drawerBatchSelected = 0
         )
+    }
+
+    @Synchronized
+    fun updateDrawer(transform: (AutomationSessionState) -> AutomationSessionState) {
+        _state.value = transform(_state.value)
+    }
+
+    @Synchronized
+    fun stopDrawerBySafety(tag: String, userMessage: String, dumpPath: String?) {
+        _state.value = _state.value.copy(
+            isUserArmed = false,
+            isPaused = false,
+            stage = AutomationStage.STOPPED_BY_SAFETY,
+            safetyHaltMessage = userMessage,
+            drawerStopTag = tag,
+            drawerLastDumpPath = dumpPath ?: _state.value.drawerLastDumpPath
+        )
+    }
+
+    @Synchronized
+    fun completeDrawerSession(statusText: String) {
+        _state.value = _state.value.copy(
+            isUserArmed = false,
+            isPaused = false,
+            stage = AutomationStage.COMPLETED,
+            drawerFinished = true,
+            drawerStatusText = statusText
+        )
+    }
+
+    /** 앱이 다시 시작됐을 때 저장해 둔 지난 세션 숫자를 복원한다 (자동화는 켜지 않음). */
+    @Synchronized
+    fun restoreDrawerSnapshot(restored: AutomationSessionState) {
+        if (_state.value.activeJobId != null) return
+        _state.value = restored.copy(isUserArmed = false, isPaused = false)
     }
 
     @Synchronized
@@ -151,6 +209,9 @@ object AutomationRuntimeController {
             stage = AutomationStage.IDLE
         )
     }
+
+    const val MIN_BATCH_LIMIT = 5
+    const val MAX_BATCH_LIMIT = 300
 
     fun isActivelyCollectingForJob(jobId: String): Boolean {
         val s = _state.value
