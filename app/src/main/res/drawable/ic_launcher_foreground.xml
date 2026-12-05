@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- 구름 형태 (자체 제작 클라우드 백업 아이콘, 말풍선 미사용) -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M73.5,69H36c-7.18,0 -13,-5.82 -13,-13 0,-6.42 4.66,-11.75 10.78,-12.8C35.84,35.61 42.77,30 51,30c8.95,0 16.38,6.54 17.76,15.1C75.42,45.73 80.5,51.31 80.5,58.1c0,6.02 -3.13,10.9 -7,10.9z" />
+    <!-- 위쪽 안전 보관 화살표 -->
+    <path
+        android:fillColor="#198754"
+        android:pathData="M54,41l-10,10h6.5v12h7v-12H64z" />
+</vector>

@@ -1,0 +1,3 @@
+38b1d3176538103809f0ca31f9a8ef2fa083a5cf9da8ba3904f39eefc75f2441  KakaoMediaBackup-safe-install.apk
+a0c25ae506608535692004b5f5e6b587fa08551e644b10cab26addd0e9beca35  KakaoMediaBackup-full-automation.apk
+68c7b4c70ac0afa72ba6f20825f5e433c411e2d867b76f77724995ad71236dcc  KakaoMediaBackup-debug.apk

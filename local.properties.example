@@ -1,0 +1,8 @@
+# Android Studio가 자동으로 생성하거나 본인 SDK 경로에 맞게 지정하세요.
+# sdk.dir=/path/to/Android/Sdk
+
+# (선택) 배포용 Release 서명 키스토어 설정 (비밀번호는 환경변수 또는 비추적 로컬 파일로만 관리)
+# RELEASE_STORE_FILE=keystore/your-release-key.jks
+# RELEASE_STORE_PASSWORD=
+# RELEASE_KEY_ALIAS=
+# RELEASE_KEY_PASSWORD=
