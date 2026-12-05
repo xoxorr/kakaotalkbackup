@@ -69,6 +69,12 @@ class KakaoBackupAccessibilityService : AccessibilityService() {
     private var phase = Phase.WAIT_GRID
     private var notKakaoTicks = 0
     private var gridLostTicks = 0
+    private var notKakaoSince = 0L
+    private var gridLostSince = 0L
+
+    /** 체크 칸을 누르는 방식: 접근성 클릭(빠름) → 안 먹히면 손가락 탭 */
+    private enum class ClickMode { UNKNOWN, NODE, GESTURE }
+    private var clickMode = ClickMode.UNKNOWN
     private var dumpedGridFirstSeen = false
     private var dumpedSelectModeFirstSeen = false
 
@@ -105,7 +111,7 @@ class KakaoBackupAccessibilityService : AccessibilityService() {
     private var downloadIsFinal = false
     @Volatile private var lastSavedToastAt = 0L
 
-    private data class PendingVerify(val bounds: List<IntRect>, val prevCountText: Int?, val prevSelectedVisible: Int)
+    private data class PendingVerify(val bounds: List<IntRect>, val prevCountText: Int?, val prevSelectedVisible: Int, val waitedOnce: Boolean = false)
     private data class PendingScroll(val fingerprint: String, val prevCountText: Int?, val hadSelectedVisible: Boolean, val usedGesture: Boolean)
 
     override fun onServiceConnected() {
@@ -150,7 +156,7 @@ class KakaoBackupAccessibilityService : AccessibilityService() {
                 SafeLog.e("A11y", "tick failed", e)
                 halt("internal_error", "앱 내부 오류로 멈췄어요. '이어서 하기'를 눌러 다시 시도해 주세요.", null, null)
             }
-            delay(TICK_MS)
+            delay(if (phase == Phase.SELECTING) TICK_FAST_MS else TICK_MS)
         }
     }
 
@@ -158,6 +164,8 @@ class KakaoBackupAccessibilityService : AccessibilityService() {
         phase = Phase.WAIT_GRID
         notKakaoTicks = 0
         gridLostTicks = 0
+        notKakaoSince = 0L
+        gridLostSince = 0L
         triedToggleMethods.clear()
         toggleTriedAtMs = 0L
         headerSignatureBeforeToggle = null
@@ -188,12 +196,14 @@ class KakaoBackupAccessibilityService : AccessibilityService() {
             if (phase == Phase.WAIT_GRID) return
             // 저장 중에는 카카오톡이 시스템 창(권한·알림)을 잠깐 띄울 수 있으므로 1분까지 기다린다
             notKakaoTicks++
-            if (notKakaoTicks >= LEFT_KAKAO_TICKS) {
+            if (notKakaoSince == 0L) notKakaoSince = System.currentTimeMillis()
+            if (System.currentTimeMillis() - notKakaoSince >= LEFT_KAKAO_MS) {
                 halt("left_kakao", "카카오톡 화면을 1분 넘게 벗어나서 멈췄어요. 카카오톡 '사진/동영상' 화면으로 돌아간 뒤 '이어서 하기'를 눌러 주세요.", root, null)
             }
             return
         }
         notKakaoTicks = 0
+        notKakaoSince = 0L
 
         val dm = resources.displayMetrics
         val screenW = maxOf(dm.widthPixels, root.boundsRight)
@@ -332,16 +342,18 @@ class KakaoBackupAccessibilityService : AccessibilityService() {
     private suspend fun onSelecting(root: UiNode, info: GridInfo, registry: Map<String, AccessibilityNodeInfo>) {
         if (!info.isDrawerGrid) {
             gridLostTicks++
+            if (gridLostSince == 0L) gridLostSince = System.currentTimeMillis()
             if (lastActionWasCellTap && gridLostTicks >= 2) {
                 // 칸을 눌렀더니 사진 보기 화면이 열린 경우 (선택 모드가 아니었음)
                 performGlobalAction(GLOBAL_ACTION_BACK)
                 halt("selection_not_detected", "사진을 눌렀더니 사진 보기 화면이 열려서 멈췄어요. 체크 버튼을 직접 눌러 사진 고르기 모드를 켠 뒤 '이어서 하기'를 눌러 주세요.", root, info)
-            } else if (gridLostTicks >= LEFT_KAKAO_TICKS) {
+            } else if (System.currentTimeMillis() - gridLostSince >= LEFT_KAKAO_MS) {
                 halt("left_kakao", "'사진/동영상' 화면을 1분 넘게 벗어나서 멈췄어요. 그 화면으로 돌아간 뒤 '이어서 하기'를 눌러 주세요.", root, info)
             }
             return
         }
         gridLostTicks = 0
+        gridLostSince = 0L
         lastActionWasCellTap = false
 
         // ---- 1. 직전 스크롤 결과 확인 ----
@@ -353,7 +365,7 @@ class KakaoBackupAccessibilityService : AccessibilityService() {
         // ---- 2. 직전 탭 결과 확인 ----
         pendingVerify?.let { pv ->
             pendingVerify = null
-            if (!verifyTaps(pv, root, info)) return
+            if (!verifyTaps(pv, root, info, registry)) return
         }
 
         val s = AutomationRuntimeController.state.value
@@ -407,7 +419,7 @@ class KakaoBackupAccessibilityService : AccessibilityService() {
                 halt("cell_not_safe", "누를 사진 위에 다른 버튼이 겹쳐 있어서 멈췄어요. 화면을 조금 올린 뒤 '이어서 하기'를 눌러 주세요.", root, info)
                 return
             }
-            val tapped = tapCells(toTap)
+            val tapped = tapCells(toTap, registry)
             if (tapped.isEmpty()) return
             lastActionWasCellTap = true
             anchor = null
@@ -489,12 +501,36 @@ class KakaoBackupAccessibilityService : AccessibilityService() {
     }
 
     /** @return true면 이어서 진행 */
-    private suspend fun verifyTaps(pv: PendingVerify, root: UiNode, info: GridInfo): Boolean {
+    private suspend fun verifyTaps(pv: PendingVerify, root: UiNode, info: GridInfo, registry: Map<String, AccessibilityNodeInfo>): Boolean {
         val tapped = pv.bounds.map { b -> info.cells.firstOrNull { it.bounds == b } }
         val states = tapped.map { it?.selection ?: CellSelection.UNKNOWN }
         val cur = info.selectedCountText
         if (pv.prevCountText != null && cur != null && cur < pv.prevCountText) {
             halt("selection_decreased", "선택 개수가 오히려 줄어서 멈췄어요.", root, info)
+            return false
+        }
+        val allSelected = states.all { it == CellSelection.SELECTED }
+        val countExact = pv.prevCountText != null && cur != null && cur == pv.prevCountText + pv.bounds.size
+        if (allSelected && (cur == null || pv.prevCountText == null || countExact)) {
+            if (cur == null) batchCount += pv.bounds.size
+            verifyRetries = 0
+            if (clickMode == ClickMode.UNKNOWN) clickMode = lastClickModeUsed
+            firstTapVerified = true
+            selectModeAssumed = false
+            return true
+        }
+        // 화면 갱신이 늦을 수 있으니 다시 누르기 전에 한 번 더 읽는다 (늦게 반영된 칸을 다시 누르면 선택이 풀림)
+        if (!pv.waitedOnce) {
+            pendingVerify = pv.copy(waitedOnce = true)
+            return false
+        }
+        // 접근성 클릭이 먹히지 않음 → 손가락 탭으로 바꾸고 안 눌린 칸을 다시 누른다 (재시도 횟수에 넣지 않음)
+        val noneRegistered = states.none { it == CellSelection.SELECTED } && (cur == null || pv.prevCountText == null || cur == pv.prevCountText)
+        if (noneRegistered && lastClickModeUsed == ClickMode.NODE) {
+            clickMode = ClickMode.GESTURE
+            val retried = tapCells(tapped.filterNotNull(), registry)
+            pendingVerify = PendingVerify(retried.map { it.bounds }, cur, info.selectedCells.size)
+            lastActionWasCellTap = true
             return false
         }
         if (states.all { it == CellSelection.UNKNOWN }) {
@@ -523,12 +559,13 @@ class KakaoBackupAccessibilityService : AccessibilityService() {
             // 중간에 안 눌린 칸만 바로 다시 누른다 (뒤 칸이 이미 선택돼 있어 '마지막 선택 다음'으로는 다시 오지 않음)
             verifyRetries++
             firstTapVerified = true
-            val retried = tapCells(notSelectedCells)
+            val retried = tapCells(notSelectedCells, registry)
             pendingVerify = PendingVerify(retried.map { it.bounds }, cur, info.selectedCells.size)
             lastActionWasCellTap = true
             return false
         }
         verifyRetries = 0
+        if (clickMode == ClickMode.UNKNOWN) clickMode = lastClickModeUsed
         if (!firstTapVerified) {
             firstTapVerified = true
             selectModeAssumed = false
@@ -536,16 +573,30 @@ class KakaoBackupAccessibilityService : AccessibilityService() {
         return true
     }
 
-    private suspend fun tapCells(cells: List<GridCell>): List<GridCell> {
+    private var lastClickModeUsed = ClickMode.GESTURE
+
+    /**
+     * 체크 칸 누르기. 체크 칸 노드가 있으면 접근성 클릭(손가락 움직임이 없어 빠르고 화면이 움직여도 정확함),
+     * 그게 안 먹히는 기기면 손가락 탭.
+     */
+    private suspend fun tapCells(cells: List<GridCell>, registry: Map<String, AccessibilityNodeInfo>): List<GridCell> {
         val done = ArrayList<GridCell>()
         for ((i, c) in cells.withIndex()) {
             val st = AutomationRuntimeController.state.value
             if (!st.isUserArmed || st.isPaused) break
-            val (x, y) = c.tapPoint ?: break
-            if (!tap(x, y)) break
+            val viaNode = clickMode != ClickMode.GESTURE &&
+                c.checkNode?.let { n -> !AutomationSafetyDetector.isDestructiveNode(n) && registry[n.nodeKey]?.performAction(AccessibilityNodeInfo.ACTION_CLICK) == true } == true
+            if (viaNode) {
+                lastClickModeUsed = ClickMode.NODE
+                if (i < cells.lastIndex) delay(NODE_CLICK_INTERVAL_MS)
+            } else {
+                val (x, y) = c.tapPoint ?: break
+                if (!tap(x, y)) break
+                lastClickModeUsed = ClickMode.GESTURE
+                if (i < cells.lastIndex) delay(TAP_INTERVAL_MS)
+            }
             done.add(c)
             lastTappedBounds = c.bounds
-            if (i < cells.lastIndex) delay(TAP_INTERVAL_MS)
         }
         return done
     }
@@ -798,18 +849,29 @@ class KakaoBackupAccessibilityService : AccessibilityService() {
         val grid = info.gridBounds ?: return null
         val safeBottom = info.noTouchZones.filter { it.width > grid.width * 0.5f && it.top > grid.centerY }.minOfOrNull { it.top } ?: grid.bottom
         val usable = (safeBottom - grid.top).coerceAtLeast(1)
-        val startY = grid.top + usable * 0.80f
-        val endY = startY - usable * 0.50f
+        // 마지막 선택 칸이 그리드 맨 위(약간 아래)에 오도록 최대한 많이 넘긴다 → 이어가기 기준은 화면에 남는다
+        val lastSel = info.selectedCells.lastOrNull()?.bounds
+        val margin = 24 * resources.displayMetrics.density
+        val wanted = lastSel?.let { it.top - grid.top - margin } ?: (usable * 0.6f)
+        val distance = wanted.coerceIn(usable * 0.2f, usable * 0.85f)
+        val startY = grid.top + usable * 0.92f
+        val endY = startY - distance
         val x = columnGapX(info) ?: (grid.left + grid.width * 0.5f)
         if (!info.isSafeTapPoint(x, startY)) return null
-        val path = Path().apply {
+        return if (dragAndHold(x, startY, endY)) true else null
+    }
+
+    /** 끌고 나서 손가락을 잠깐 멈춘 뒤 뗀다 → 관성(플링) 없이 끈 만큼만 넘어감 */
+    private suspend fun dragAndHold(x: Float, startY: Float, endY: Float): Boolean {
+        val move = Path().apply {
             moveTo(x, startY)
             lineTo(x, endY)
         }
-        val gesture = GestureDescription.Builder()
-            .addStroke(GestureDescription.StrokeDescription(path, 0L, SWIPE_DURATION_MS))
-            .build()
-        return if (dispatchAndAwait(gesture)) true else null
+        val s1 = GestureDescription.StrokeDescription(move, 0L, SWIPE_DURATION_MS, true)
+        if (!dispatchAndAwait(GestureDescription.Builder().addStroke(s1).build())) return false
+        val hold = Path().apply { moveTo(x, endY) }
+        val s2 = s1.continueStroke(hold, 0L, SWIPE_HOLD_MS, false)
+        return dispatchAndAwait(GestureDescription.Builder().addStroke(s2).build())
     }
 
     /** 첫째·둘째 열 사이 틈의 x 좌표 (틈이 3px 이상일 때) */
@@ -827,11 +889,7 @@ class KakaoBackupAccessibilityService : AccessibilityService() {
         val startY = grid.top + grid.height * 0.30f
         val endY = startY + grid.height * 0.25f
         if (!info.isSafeTapPoint(x, startY)) return false
-        val path = Path().apply {
-            moveTo(x, startY)
-            lineTo(x, endY)
-        }
-        return dispatchAndAwait(GestureDescription.Builder().addStroke(GestureDescription.StrokeDescription(path, 0L, SWIPE_DURATION_MS)).build())
+        return dragAndHold(x, startY, endY)
     }
 
     private suspend fun dispatchAndAwait(gesture: GestureDescription): Boolean = suspendCancellableCoroutine { cont ->
@@ -885,11 +943,14 @@ class KakaoBackupAccessibilityService : AccessibilityService() {
     companion object {
         const val KAKAO_PACKAGE = "com.kakao.talk"
         private const val TICK_MS = 700L
-        private const val TAP_INTERVAL_MS = 140L
-        private const val TAP_DURATION_MS = 60L
-        private const val SWIPE_DURATION_MS = 900L // 천천히 끌어야 손을 뗀 뒤 관성으로 더 넘어가지 않음
+        private const val TICK_FAST_MS = 220L // 사진 고르는 동안
+        private const val TAP_INTERVAL_MS = 60L
+        private const val TAP_DURATION_MS = 40L
+        private const val NODE_CLICK_INTERVAL_MS = 15L
+        private const val SWIPE_DURATION_MS = 380L
+        private const val SWIPE_HOLD_MS = 120L // 끝에서 멈춰 관성 제거
         private const val TOGGLE_SETTLE_MS = 1_400L
-        private const val LEFT_KAKAO_TICKS = 86 // 약 1분
+        private const val LEFT_KAKAO_MS = 60_000L
         private const val NO_CHANGE_SCROLLS_FOR_END = 3
         private const val DOWNLOAD_STABLE_TICKS = 4
         private const val DOWNLOAD_STABLE_TICKS_NOT_CLEARED = 22 // 약 15초

@@ -56,6 +56,8 @@ data class GridCell(
     val safeFraction: Float,
     val tapPoint: Pair<Float, Float>?,
     val tapOnCheck: Boolean = false,
+    /** 체크 칸 노드 (접근성 클릭용) */
+    val checkNode: UiNode? = null,
     val label: String
 ) {
     val isTappable: Boolean
@@ -312,6 +314,7 @@ object DrawerGridAnalyzer {
                         safeFraction = safeFrac,
                         tapPoint = tap,
                         tapOnCheck = gridHasChecks,
+                        checkNode = if (gridHasChecks && tap != null) check else null,
                         label = labelOf(n).ifEmpty { n.flatten().firstNotNullOfOrNull { c -> labelOf(c).takeIf { it.isNotEmpty() } }.orEmpty() }
                     )
                 )
